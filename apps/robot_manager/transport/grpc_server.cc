@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "robot/v1/robot_control.grpc.pb.h"
+#include "robot/v1/robot.grpc.pb.h"
 
 namespace robot {
 namespace {
@@ -99,6 +99,33 @@ robot::v1::CommandState ToProtoCommandState(CommandState state) {
   return robot::v1::COMMAND_STATE_UNSPECIFIED;
 }
 
+void PopulateCommandResult(const CommandRecord& record,
+                           robot::v1::Command* response) {
+  ::grpc::StatusCode fallback = ::grpc::StatusCode::OK;
+  switch (record.state) {
+    case CommandState::kQueued:
+    case CommandState::kRunning:
+      return;
+    case CommandState::kSucceeded:
+      break;
+    case CommandState::kCancelled:
+    case CommandState::kStopped:
+      fallback = ::grpc::StatusCode::CANCELLED;
+      break;
+    case CommandState::kTimedOut:
+      fallback = ::grpc::StatusCode::DEADLINE_EXCEEDED;
+      break;
+    case CommandState::kFailed:
+      fallback = ::grpc::StatusCode::INTERNAL;
+      break;
+  }
+  auto* result = response->mutable_result();
+  result->set_code(record.result.ok() ? fallback
+                                      : ToGrpcStatus(record.result).error_code());
+  result->set_message(record.result.message());
+  result->set_vendor_code(record.result.vendor_code());
+}
+
 robot::v1::LifecycleState ToProtoLifecycleState(RobotLifecycleState state) {
   switch (state) {
     case RobotLifecycleState::kDisconnected:
@@ -158,6 +185,15 @@ void PopulatePose(const CartesianPose& source,
   destination->set_joint_6_turn(source.joint_6_turn);
 }
 
+void PopulateTimestamp(std::chrono::system_clock::time_point time,
+                       google::protobuf::Timestamp* destination) {
+  const auto seconds = std::chrono::floor<std::chrono::seconds>(time);
+  const auto nanos =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(time - seconds);
+  destination->set_seconds(seconds.time_since_epoch().count());
+  destination->set_nanos(static_cast<std::int32_t>(nanos.count()));
+}
+
 void PopulateState(const std::string& robot_id, const RobotSnapshot& source,
                    robot::v1::RobotState* destination) {
   // 将内部不可变状态快照复制为 protobuf。steady_clock 只适合计算年龄，
@@ -204,13 +240,138 @@ void PopulateState(const std::string& robot_id, const RobotSnapshot& source,
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
             timestamp_now - source.observed_at);
   }
-  const auto now = observed_at.time_since_epoch();
-  const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);
-  const auto nanoseconds =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds);
-  destination->mutable_observed_at()->set_seconds(seconds.count());
-  destination->mutable_observed_at()->set_nanos(
-      static_cast<std::int32_t>(nanoseconds.count()));
+  PopulateTimestamp(observed_at, destination->mutable_observed_at());
+}
+
+const v1::CommandContext& GetCommandContext(const v1::CommandContext& context) {
+  return context;
+}
+
+template <typename Request>
+const v1::CommandContext& GetCommandContext(const Request& request) {
+  return request.context();
+}
+
+Status ReadPayload(const v1::CommandContext&, CommandPayload&) {
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::MoveJRequest& request, CommandPayload& payload) {
+  const auto& target = request.target();
+  if (target.position().degrees().empty() || !request.has_profile()) {
+    return Status(StatusCode::kInvalidArgument,
+                  "MoveJ requires joint coordinates and a motion profile");
+  }
+  const auto& degrees = target.position().degrees();
+  MoveJPayload move;
+  move.target.position.degrees.assign(degrees.begin(), degrees.end());
+  move.target.tool_name = target.tool_name();
+  move.target.work_object_name = target.work_object_name();
+  move.profile = {request.profile().speed_percent(), request.profile().blend()};
+  payload = std::move(move);
+  return Status::Ok();
+}
+
+CartesianMotionProfile FromProtoProfile(
+    const v1::CartesianMotionProfile& profile) {
+  return {profile.speed_mm_per_second(), profile.blend_mm()};
+}
+
+Status ReadPayload(const v1::MoveLRequest& request, CommandPayload& payload) {
+  const auto& target = request.target();
+  if (!target.has_pose() || !request.has_profile()) {
+    return Status(StatusCode::kInvalidArgument,
+                  "MoveL requires a Cartesian target and motion profile");
+  }
+  payload = MoveLPayload{{FromProtoPose(target.pose()), target.tool_name(),
+                          target.work_object_name()},
+                         FromProtoProfile(request.profile())};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::MoveCRequest& request, CommandPayload& payload) {
+  const auto& via = request.via();
+  const auto& end = request.end();
+  if (!via.has_pose() || !end.has_pose() || !request.has_profile()) {
+    return Status(StatusCode::kInvalidArgument,
+                  "MoveC requires via and end poses and a motion profile");
+  }
+  if (via.tool_name() != end.tool_name() ||
+      via.work_object_name() != end.work_object_name()) {
+    return Status(StatusCode::kInvalidArgument,
+                  "MoveC via and end must use the same tool and work object");
+  }
+  payload = MoveCPayload{{FromProtoPose(via.pose()), FromProtoPose(end.pose()),
+                          end.tool_name(), end.work_object_name()},
+                         FromProtoProfile(request.profile())};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::StopRequest& request, CommandPayload& payload) {
+  StopMode mode;
+  switch (request.mode()) {
+    case v1::STOP_MODE_UNSPECIFIED:
+    case v1::STOP_MODE_CONTROLLED:
+      mode = StopMode::kControlled;
+      break;
+    case v1::STOP_MODE_QUICK:
+      mode = StopMode::kQuick;
+      break;
+    case v1::STOP_MODE_POWER_OFF_REQUEST:
+      mode = StopMode::kPowerOffRequest;
+      break;
+    default:
+      return Status(StatusCode::kInvalidArgument, "stop mode is invalid");
+  }
+  payload = StopPayload{mode};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::JogRequest& request, CommandPayload& payload) {
+  JogFrame frame;
+  switch (request.frame()) {
+    case v1::JOG_FRAME_UNSPECIFIED:
+    case v1::JOG_FRAME_JOINT:
+      frame = JogFrame::kJoint;
+      break;
+    case v1::JOG_FRAME_ROBOT:
+      frame = JogFrame::kRobot;
+      break;
+    case v1::JOG_FRAME_TOOL:
+      frame = JogFrame::kTool;
+      break;
+    case v1::JOG_FRAME_USER:
+      frame = JogFrame::kUser;
+      break;
+    case v1::JOG_FRAME_WORLD:
+      frame = JogFrame::kWorld;
+      break;
+    default:
+      return Status(StatusCode::kInvalidArgument, "jog frame is invalid");
+  }
+  if (request.direction() != -1 && request.direction() != 1) {
+    return Status(StatusCode::kInvalidArgument, "jog direction must be -1 or 1");
+  }
+  payload = JogCommand{frame, request.axis(),
+                       static_cast<JogDirection>(request.direction()),
+                       request.start()};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::SetSpeedRequest& request, CommandPayload& payload) {
+  payload = SpeedPayload{request.ratio()};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::WriteDORequest& request, CommandPayload& payload) {
+  payload = DigitalOutputPayload{request.index(), request.value()};
+  return Status::Ok();
+}
+
+Status ReadPayload(const v1::LoadProgramRequest& request,
+                   CommandPayload& payload) {
+  payload = ProgramPayload{request.name()};
+  return Status::Ok();
 }
 
 class RobotControlEndpoint final
@@ -227,7 +388,8 @@ class RobotControlEndpoint final
       const robot::v1::AcquireControlLeaseRequest* request,
       robot::v1::ControlLease* response) override {
     // 每个 RPC 都先做客户端证书鉴权，再确认 robot_id 属于本实例。
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -244,7 +406,8 @@ class RobotControlEndpoint final
       ::grpc::ServerContext* context,
       const robot::v1::RenewControlLeaseRequest* request,
       robot::v1::ControlLease* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -257,44 +420,142 @@ class RobotControlEndpoint final
     return ::grpc::Status::OK;
   }
 
+  ::grpc::Status QueryLease(::grpc::ServerContext* context,
+                            const robot::v1::QueryLeaseRequest* request,
+                            robot::v1::ControlLease* response) override {
+    const auto status = ValidateRequest(*context, request->robot_id());
+    if (!status.ok()) {
+      return status;
+    }
+    const auto lease =
+        service_->QueryControlLease(request->lease_id(), request->client_id());
+    if (!lease.ok()) {
+      return ToGrpcStatus(lease.status());
+    }
+    PopulateLease(lease.value(), response);
+    return ::grpc::Status::OK;
+  }
+
   ::grpc::Status ReleaseControlLease(
       ::grpc::ServerContext* context,
       const robot::v1::ReleaseControlLeaseRequest* request,
       google::protobuf::Empty*) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
     return ToGrpcStatus(service_->ReleaseControlLease(request->lease_id(),
-                                                       request->client_id()));
+                                                      request->client_id()));
   }
 
-  ::grpc::Status SubmitCommand(::grpc::ServerContext* context,
-                               const robot::v1::CommandRequest* request,
-                               robot::v1::CommandAccepted* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
-    if (!status.ok()) {
-      return status;
-    }
-    // gRPC 线程只负责校验和入队，不直接调用厂商 SDK；真正执行由
-    // CommandExecutor 的单写者线程串行完成。
-    StatusOr<CommandRequest> command = FromProtoCommand(*request);
-    if (!command.ok()) {
-      return ToGrpcStatus(command.status());
-    }
-    StatusOr<std::uint64_t> command_id =
-        service_->Submit(std::move(command.value()));
-    if (!command_id.ok()) {
-      return ToGrpcStatus(command_id.status());
-    }
-    response->set_command_id(command_id.value());
-    return ::grpc::Status::OK;
+  ::grpc::Status MoveJ(
+      ::grpc::ServerContext* context, const v1::MoveJRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kMoveJ, response);
+  }
+
+  ::grpc::Status MoveL(
+      ::grpc::ServerContext* context, const v1::MoveLRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kMoveL, response);
+  }
+
+  ::grpc::Status MoveC(
+      ::grpc::ServerContext* context, const v1::MoveCRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kMoveC, response);
+  }
+
+  ::grpc::Status Hold(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kHold, response);
+  }
+
+  ::grpc::Status Resume(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kResume, response);
+  }
+
+  ::grpc::Status Stop(
+      ::grpc::ServerContext* context, const v1::StopRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kStop, response);
+  }
+
+  ::grpc::Status Jog(
+      ::grpc::ServerContext* context, const v1::JogRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kJog, response);
+  }
+
+  ::grpc::Status SetSpeed(
+      ::grpc::ServerContext* context, const v1::SetSpeedRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kSetGlobalSpeed, response);
+  }
+
+  ::grpc::Status ClearFault(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kClearFault, response);
+  }
+
+  ::grpc::Status WriteDO(
+      ::grpc::ServerContext* context, const v1::WriteDORequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kWriteDigitalOutput, response);
+  }
+
+  ::grpc::Status LoadProgram(
+      ::grpc::ServerContext* context, const v1::LoadProgramRequest* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kLoadProgram, response);
+  }
+
+  ::grpc::Status StartProgram(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kStartProgram, response);
+  }
+
+  ::grpc::Status StopProgram(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kStopProgram, response);
+  }
+
+  ::grpc::Status AcquireApiControl(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kAcquireControl, response);
+  }
+
+  ::grpc::Status ReleaseApiControl(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kReleaseControl, response);
+  }
+
+  ::grpc::Status PowerOn(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kPowerOn, response);
+  }
+
+  ::grpc::Status PowerOff(
+      ::grpc::ServerContext* context, const v1::CommandContext* request,
+      v1::CommandAccepted* response) override {
+    return Submit(*context, *request, CommandType::kPowerOff, response);
   }
 
   ::grpc::Status GetCommand(::grpc::ServerContext* context,
                             const robot::v1::GetCommandRequest* request,
                             robot::v1::Command* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -305,15 +566,15 @@ class RobotControlEndpoint final
     }
     response->set_command_id(command.value().id);
     response->set_state(ToProtoCommandState(command.value().state));
-    response->set_error_message(command.value().result.message());
-    response->set_vendor_error_code(command.value().result.vendor_code());
+    PopulateCommandResult(command.value(), response);
     return ::grpc::Status::OK;
   }
 
   ::grpc::Status GetState(::grpc::ServerContext* context,
                           const robot::v1::GetStateRequest* request,
                           robot::v1::RobotState* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -325,7 +586,8 @@ class RobotControlEndpoint final
       ::grpc::ServerContext* context,
       const robot::v1::StreamStateRequest* request,
       ::grpc::ServerWriter<robot::v1::RobotState>* writer) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -350,7 +612,8 @@ class RobotControlEndpoint final
   ::grpc::Status ReadAlarms(::grpc::ServerContext* context,
                             const robot::v1::GetStateRequest* request,
                             robot::v1::AlarmList* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -372,7 +635,8 @@ class RobotControlEndpoint final
       ::grpc::ServerContext* context,
       const robot::v1::ReadDigitalIoRequest* request,
       robot::v1::DigitalIoValue* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -389,7 +653,8 @@ class RobotControlEndpoint final
       ::grpc::ServerContext* context,
       const robot::v1::ReadDigitalIoRequest* request,
       robot::v1::DigitalIoValue* response) override {
-    const ::grpc::Status status = ValidateRequest(*context, request->robot_id());
+    const ::grpc::Status status =
+        ValidateRequest(*context, request->robot_id());
     if (!status.ok()) {
       return status;
     }
@@ -403,6 +668,39 @@ class RobotControlEndpoint final
   }
 
  private:
+  template <typename Request>
+  ::grpc::Status Submit(const ::grpc::ServerContext& context,
+                        const Request& request, CommandType type,
+                        v1::CommandAccepted* response) {
+    const v1::CommandContext& fields = GetCommandContext(request);
+    const auto auth = ValidateRequest(context, fields.robot_id());
+    if (!auth.ok()) return auth;
+    constexpr auto max_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::duration::max());
+    if (fields.timeout_ms() < 0 || fields.timeout_ms() > max_timeout.count()) {
+      return ::grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT,
+                            "command timeout is out of range");
+    }
+
+    CommandRequest command;
+    command.type = type;
+    command.client_id = fields.client_id();
+    command.lease_id = fields.lease_id();
+    command.idempotency_key = fields.idempotency_key();
+    if (fields.timeout_ms() > 0) {
+      command.timeout = std::chrono::milliseconds(fields.timeout_ms());
+    }
+    const Status status = ReadPayload(request, command.payload);
+    if (!status.ok()) return ToGrpcStatus(status);
+
+    // CommandExecutor validates site limits and queues the command for its
+    // single writer. RPC handlers do not call the driver directly.
+    const auto command_id = service_->Submit(std::move(command));
+    if (!command_id.ok()) return ToGrpcStatus(command_id.status());
+    response->set_command_id(command_id.value());
+    return ::grpc::Status::OK;
+  }
+
   ::grpc::Status ValidateRequest(const ::grpc::ServerContext& context,
                                  const std::string& robot_id) const {
     const ::grpc::Status status = Authorize(context);
@@ -421,7 +719,7 @@ class RobotControlEndpoint final
       return ::grpc::Status(::grpc::StatusCode::UNAUTHENTICATED,
                             "mTLS client certificate is required");
     }
-    for (const grpc::string_ref identity : auth_context->GetPeerIdentity()) {
+    for (const auto& identity : auth_context->GetPeerIdentity()) {
       const std::string common_name(identity.data(), identity.size());
       if (std::find(allowed_client_common_names_.begin(),
                     allowed_client_common_names_.end(),
@@ -445,177 +743,11 @@ class RobotControlEndpoint final
                             robot::v1::ControlLease* response) {
     response->set_lease_id(lease.id);
     response->set_client_id(lease.client_id);
+    PopulateTimestamp(lease.expires_at_utc, response->mutable_expires_at());
     const auto remaining = lease.expires_at - std::chrono::steady_clock::now();
     response->set_expires_in_ms(std::max<std::int64_t>(
         0, std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
                .count()));
-  }
-
-  static StatusOr<CommandRequest> FromProtoCommand(
-      const robot::v1::CommandRequest& source) {
-    // protobuf oneof 到领域命令的唯一转换入口。这里做协议级检查（例如
-    // 点动方向、超时），更深的状态/安全检查留给 CommandGuard。
-    if (source.timeout_ms() < 0) {
-      return Status(StatusCode::kInvalidArgument,
-                    "command timeout must not be negative");
-    }
-    CommandRequest destination;
-    destination.client_id = source.client_id();
-    destination.lease_id = source.lease_id();
-    destination.idempotency_key = source.idempotency_key();
-    destination.timeout = std::chrono::milliseconds(
-        source.timeout_ms() > 0 ? source.timeout_ms() : 30000);
-
-    switch (source.command_case()) {
-      case robot::v1::CommandRequest::kAcquireControl:
-        destination.type = CommandType::kAcquireControl;
-        break;
-      case robot::v1::CommandRequest::kReleaseControl:
-        destination.type = CommandType::kReleaseControl;
-        break;
-      case robot::v1::CommandRequest::kPowerOn:
-        destination.type = CommandType::kPowerOn;
-        break;
-      case robot::v1::CommandRequest::kPowerOff:
-        destination.type = CommandType::kPowerOff;
-        break;
-      case robot::v1::CommandRequest::kClearFault:
-        destination.type = CommandType::kClearFault;
-        break;
-      case robot::v1::CommandRequest::kSetGlobalSpeed:
-        destination.type = CommandType::kSetGlobalSpeed;
-        destination.payload = SpeedPayload{source.set_global_speed().ratio()};
-        break;
-      case robot::v1::CommandRequest::kMoveJ: {
-        if (source.move_j().target().degrees_size() == 0) {
-          return Status(StatusCode::kInvalidArgument,
-                        "MoveJ requires at least one joint value");
-        }
-        MoveJPayload payload;
-        payload.target.position.degrees.reserve(source.move_j().target().degrees_size());
-        for (int index = 0; index < source.move_j().target().degrees_size(); ++index) {
-          payload.target.position.degrees.push_back(source.move_j().target().degrees(index));
-        }
-        payload.target.tool_name = source.move_j().tool_name();
-        payload.target.work_object_name = source.move_j().work_object_name();
-        payload.profile.speed_percent = source.move_j().speed_percent();
-        payload.profile.blend = source.move_j().blend();
-        destination.type = CommandType::kMoveJ;
-        destination.payload = payload;
-        break;
-      }
-      case robot::v1::CommandRequest::kMoveL: {
-        MoveLPayload payload;
-        payload.target.pose = FromProtoPose(source.move_l().target());
-        payload.target.tool_name = source.move_l().tool_name();
-        payload.target.work_object_name = source.move_l().work_object_name();
-        payload.profile.speed_mm_per_second =
-            source.move_l().speed_mm_per_second();
-        payload.profile.blend_mm = source.move_l().blend_mm();
-        destination.type = CommandType::kMoveL;
-        destination.payload = payload;
-        break;
-      }
-      case robot::v1::CommandRequest::kMoveC: {
-        MoveCPayload payload;
-        payload.target.via = FromProtoPose(source.move_c().via());
-        payload.target.target = FromProtoPose(source.move_c().target());
-        payload.target.tool_name = source.move_c().tool_name();
-        payload.target.work_object_name = source.move_c().work_object_name();
-        payload.profile.speed_mm_per_second =
-            source.move_c().speed_mm_per_second();
-        payload.profile.blend_mm = source.move_c().blend_mm();
-        destination.type = CommandType::kMoveC;
-        destination.payload = payload;
-        break;
-      }
-      case robot::v1::CommandRequest::kHold:
-        destination.type = CommandType::kHold;
-        break;
-      case robot::v1::CommandRequest::kResume:
-        destination.type = CommandType::kResume;
-        break;
-      case robot::v1::CommandRequest::kStop:
-        destination.type = CommandType::kStop;
-        destination.payload = StopPayload{ToStopMode(source.stop().mode())};
-        break;
-      case robot::v1::CommandRequest::kJog:
-        switch (source.jog().frame()) {
-          case robot::v1::JOG_FRAME_UNSPECIFIED:
-          case robot::v1::JOG_FRAME_JOINT:
-          case robot::v1::JOG_FRAME_ROBOT:
-          case robot::v1::JOG_FRAME_TOOL:
-          case robot::v1::JOG_FRAME_USER:
-          case robot::v1::JOG_FRAME_WORLD:
-            break;
-          default:
-            return Status(StatusCode::kInvalidArgument, "jog frame is invalid");
-        }
-        if (source.jog().direction() != -1 && source.jog().direction() != 1) {
-          return Status(StatusCode::kInvalidArgument,
-                        "jog direction must be -1 or 1");
-        }
-        destination.type = CommandType::kJog;
-        destination.payload =
-            JogCommand{ToJogFrame(source.jog().frame()), source.jog().axis(),
-                       source.jog().direction() < 0 ? JogDirection::kNegative
-                                                    : JogDirection::kPositive,
-                       source.jog().start()};
-        break;
-      case robot::v1::CommandRequest::kWriteDigitalOutput:
-        destination.type = CommandType::kWriteDigitalOutput;
-        destination.payload =
-            DigitalOutputPayload{source.write_digital_output().index(),
-                                 source.write_digital_output().value()};
-        break;
-      case robot::v1::CommandRequest::kLoadProgram:
-        destination.type = CommandType::kLoadProgram;
-        destination.payload = ProgramPayload{source.load_program().name()};
-        break;
-      case robot::v1::CommandRequest::kStartProgram:
-        destination.type = CommandType::kStartProgram;
-        break;
-      case robot::v1::CommandRequest::kStopProgram:
-        destination.type = CommandType::kStopProgram;
-        break;
-      case robot::v1::CommandRequest::COMMAND_NOT_SET:
-        return Status(StatusCode::kInvalidArgument,
-                      "command payload is required");
-    }
-    return destination;
-  }
-
-  static StopMode ToStopMode(robot::v1::StopMode mode) {
-    switch (mode) {
-      case robot::v1::STOP_MODE_QUICK:
-        return StopMode::kQuick;
-      case robot::v1::STOP_MODE_POWER_OFF_REQUEST:
-        return StopMode::kPowerOffRequest;
-      case robot::v1::STOP_MODE_UNSPECIFIED:
-      case robot::v1::STOP_MODE_CONTROLLED:
-        return StopMode::kControlled;
-      default:
-        return StopMode::kControlled;
-    }
-  }
-
-  static JogFrame ToJogFrame(robot::v1::JogFrame frame) {
-    // 未指定 frame 按关节点动处理，与领域模型的安全默认值保持一致。
-    switch (frame) {
-      case robot::v1::JOG_FRAME_ROBOT:
-        return JogFrame::kRobot;
-      case robot::v1::JOG_FRAME_TOOL:
-        return JogFrame::kTool;
-      case robot::v1::JOG_FRAME_USER:
-        return JogFrame::kUser;
-      case robot::v1::JOG_FRAME_WORLD:
-        return JogFrame::kWorld;
-      case robot::v1::JOG_FRAME_UNSPECIFIED:
-      case robot::v1::JOG_FRAME_JOINT:
-        return JogFrame::kJoint;
-      default:
-        return JogFrame::kJoint;
-    }
   }
 
   const std::string robot_id_;

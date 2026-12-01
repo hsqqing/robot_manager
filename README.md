@@ -75,11 +75,12 @@ The build accepts both the official gRPC CMake package and Linux distribution
 packages that provide gRPC through headers, `libgrpc++`, and
 `grpc_cpp_plugin` only (including Ubuntu 20.04).
 
-For example, on Ubuntu/Debian the package set is typically:
+For the production preset on Ubuntu/Debian, install the build tools and development packages:
 
 ```sh
 sudo apt-get install build-essential cmake ninja-build protobuf-compiler \
-  libprotobuf-dev libgrpc++-dev protobuf-compiler-grpc
+  libprotobuf-dev libgrpc++-dev protobuf-compiler-grpc \
+  pkg-config libyaml-dev nlohmann-json3-dev
 ```
 
 Third-party prerequisites are not stored in the repository (`.gitignore`
@@ -96,6 +97,10 @@ cmake --preset linux-mock-debug
 cmake --build --preset linux-mock-debug
 ctest --preset linux-mock-debug
 ```
+
+`linux-efort-release` 预设会同时编译 Graph 节点插件，产物位于
+`build/linux-efort-release/nodes/robot/`。其他配置可通过 `-DROBOT_BUILD_PLUGINS=ON`
+启用插件，也可在 `plugins/` 下独立构建。见[插件构建与部署说明](plugins/README.md)。
 
 ## gRPC toolchain
 
@@ -164,8 +169,12 @@ The three model examples differ only in model identity and site configuration;
 all use `libEftSdk.so`. At connection time the service calls
 `GetCurrentRobotType` and rejects a configured/actual model mismatch.
 
-The gRPC schema is in `api/proto/robot/v1/robot_control.proto`. Production
-gRPC requires mTLS: configure `transport.grpc.client_ca_file`,
+The gRPC service is defined in `api/proto/robot/v1/robot.proto`. Callers submit
+actions such as `MoveJ`, `MoveL` and `MoveC` with a target, a motion profile
+and a command context, then use `GetCommand` to read the execution result.
+`common.proto` defines motion types and result status. `lease.proto` defines
+control leases, including how the owner can query the expiration time.
+Production gRPC requires mTLS: configure `transport.grpc.client_ca_file`,
 `transport.grpc.server_certificate_chain_file`,
 `transport.grpc.server_private_key_file`, and a nonempty
 `transport.grpc.allowed_client_common_names` allowlist. Plaintext gRPC is

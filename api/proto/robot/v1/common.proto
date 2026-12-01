@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package robot.v1;
+
+message JointPosition {
+  repeated double degrees = 1;
+}
+
+message CartesianPose {
+  double x_mm = 1;
+  double y_mm = 2;
+  double z_mm = 3;
+  double a_deg = 4;
+  double b_deg = 5;
+  double c_deg = 6;
+  int32 configuration = 7;
+  int32 joint_1_turn = 8;
+  int32 joint_4_turn = 9;
+  int32 joint_6_turn = 10;
+}
+
+message JointTarget {
+  JointPosition position = 1;
+  string tool_name = 2;
+  string work_object_name = 3;
+}
+
+message CartesianTarget {
+  CartesianPose pose = 1;
+  string tool_name = 2;
+  string work_object_name = 3;
+}
+
+message JointMotionProfile {
+  int32 speed_percent = 1;
+  double blend = 2;
+}
+
+message CartesianMotionProfile {
+  int32 speed_mm_per_second = 1;
+  double blend_mm = 2;
+}
+
+// The final execution result of an accepted command.
+message Status {
+  int32 code = 1;  // Standard gRPC status code, zero on success.
+  string message = 2;
+  int32 vendor_code = 3;
+}

@@ -300,6 +300,15 @@ class CommandExecutor::Impl {
     return lease_manager_.Renew(lease_id, client_id);
   }
 
+  StatusOr<ControlLease> QueryControlLease(const std::string& lease_id,
+                                           const std::string& client_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_ || shutting_down_) {
+      return Status(StatusCode::kUnavailable, "command executor is not running");
+    }
+    return lease_manager_.Query(lease_id, client_id);
+  }
+
   Status ReleaseControlLease(const std::string& lease_id,
                              const std::string& client_id) {
     const Status status = lease_manager_.Release(lease_id, client_id);
@@ -1089,6 +1098,11 @@ StatusOr<ControlLease> CommandExecutor::AcquireControlLease(
 StatusOr<ControlLease> CommandExecutor::RenewControlLease(
     const std::string& lease_id, const std::string& client_id) {
   return impl_->RenewControlLease(lease_id, client_id);
+}
+
+StatusOr<ControlLease> CommandExecutor::QueryControlLease(
+    const std::string& lease_id, const std::string& client_id) const {
+  return impl_->QueryControlLease(lease_id, client_id);
 }
 
 Status CommandExecutor::ReleaseControlLease(const std::string& lease_id,

@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.16)
+project(graph_c_abi_plugin LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT GRAPH_INCLUDE_DIR)
+  set(GRAPH_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../include")
+endif()
+find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp REQUIRED)
+add_library(graph_c_abi_plugin SHARED plugin.cc)
+target_include_directories(graph_c_abi_plugin PRIVATE "${GRAPH_INCLUDE_DIR}"
+  "${NLOHMANN_JSON_INCLUDE_DIR}")
+set_target_properties(graph_c_abi_plugin PROPERTIES PREFIX "lib")

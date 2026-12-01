@@ -10,3 +10,7 @@ robot_enable_warnings(robot_unit_tests)
 add_test(NAME robot_unit_tests COMMAND robot_unit_tests)
 set_tests_properties(robot_unit_tests PROPERTIES
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
+if(ROBOT_BUILD_APPS AND ROBOT_ENABLE_EFORT)
+  add_test(NAME robot_manager_efort_startup COMMAND robot-manager --version)
+endif()

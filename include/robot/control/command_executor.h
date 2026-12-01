@@ -46,6 +46,8 @@ class CommandExecutor : public RobotService {
       const std::string& client_id) override;
   StatusOr<ControlLease> RenewControlLease(
       const std::string& lease_id, const std::string& client_id) override;
+  StatusOr<ControlLease> QueryControlLease(
+      const std::string& lease_id, const std::string& client_id) const override;
   Status ReleaseControlLease(const std::string& lease_id,
                              const std::string& client_id) override;
 

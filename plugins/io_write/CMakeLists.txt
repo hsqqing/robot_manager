@@ -1,0 +1,1 @@
+hf_add_robot_command(io_write IoWrite)

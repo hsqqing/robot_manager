@@ -1,0 +1,1 @@
+hf_add_robot_command(set_speed SetSpeed)

@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "workflow_id": "streaming-video-pipeline",
+  "plugins": [],
+  "nodes": [
+    {
+      "id": "source1",
+      "type": "demo.source",
+      "execution_mode": "streaming",
+      "parameters": {
+        "frame_count": 1000,
+        "packet_bytes": 4096
+      }
+    },
+    {
+      "id": "source2",
+      "type": "demo.source",
+      "execution_mode": "streaming",
+      "parameters": {
+        "frame_count": 1000,
+        "packet_bytes": 4096
+      }
+    },
+    {
+      "id": "decode",
+      "type": "demo.decoder",
+      "execution_mode": "streaming",
+      "parameters": {
+        "width": 64,
+        "height": 36,
+        "decode_ms": 1
+      }
+    },
+    {
+      "id": "infer",
+      "type": "demo.infer",
+      "execution_mode": "streaming",
+      "parameters": {
+        "confidence_threshold": 0.6,
+        "inference_ms": 2
+      }
+    },
+    {
+      "id": "osd",
+      "type": "demo.osd",
+      "execution_mode": "streaming",
+      "parameters": {
+        "box_color": "green",
+        "report_every": 100
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "node": "source1",
+        "port": "out"
+      },
+      "to": {
+        "node": "decode",
+        "port": "in"
+      },
+      "caps": [
+        "video/raw"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 4
+      }
+    },
+    {
+      "from": {
+        "node": "source2",
+        "port": "out"
+      },
+      "to": {
+        "node": "decode",
+        "port": "in"
+      },
+      "caps": [
+        "video/raw"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 4
+      }
+    },
+    {
+      "from": {
+        "node": "decode",
+        "port": "out"
+      },
+      "to": {
+        "node": "infer",
+        "port": "in"
+      },
+      "caps": [
+        "video/frame"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 4
+      }
+    },
+    {
+      "from": {
+        "node": "infer",
+        "port": "out"
+      },
+      "to": {
+        "node": "osd",
+        "port": "in"
+      },
+      "caps": [
+        "video/frame"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 8
+      }
+    }
+  ],
+  "completion": {
+    "op": "all",
+    "idle_timeout_ms": 0,
+    "conditions": [
+      {
+        "kind": "all_required_eos",
+        "terminal_ports": [
+          "osd.out"
+        ]
+      }
+    ]
+  }
+}

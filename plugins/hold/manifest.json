@@ -1,0 +1,70 @@
+{
+  "name": "hold",
+  "version": "1.0.0",
+  "abi": "graph_sdk/1",
+  "nodes": [
+    {
+      "type": "hold",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "resource": {
+            "type": "string",
+            "minLength": 1,
+            "default": "robot",
+            "description": "Shared robot resource name"
+          },
+          "grpc": {
+            "type": "object",
+            "properties": {
+              "endpoint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "robot_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Server robot ID; defaults to the resource name"
+              },
+              "lease_ttl_ms": {
+                "type": "integer",
+                "minimum": 300,
+                "maximum": 60000,
+                "default": 3000
+              },
+              "lease_renew_ms": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 20000,
+                "default": 1000,
+                "description": "Must not exceed one third of lease_ttl_ms"
+              },
+              "move_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30000,
+                "default": 30000
+              },
+              "io_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5000,
+                "default": 1000
+              }
+            },
+            "required": [
+              "endpoint"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "grpc"
+        ],
+        "additionalProperties": false
+      },
+      "execution": "task_once",
+      "description": "One activation per pipeline run; use after for completion dependencies"
+    }
+  ]
+}

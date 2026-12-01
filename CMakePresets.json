@@ -21,12 +21,13 @@
     {
       "name": "linux-efort-release",
       "displayName": "Linux EFORT Release",
-      "description": "EFORT SDK and gRPC production build",
+      "description": "Production build with the EFORT SDK, gRPC and Graph node plugins",
       "binaryDir": "${sourceDir}/build/linux-efort-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "ROBOT_ENABLE_EFORT": "ON",
         "ROBOT_ENABLE_GRPC": "ON",
+        "ROBOT_BUILD_PLUGINS": "ON",
         "ROBOT_BUILD_TESTS": "ON",
         "EFORT_SDK_ROOT": "${sourceDir}/3rdparty/efort_sdk",
         "CMAKE_PREFIX_PATH": "${sourceDir}/3rdparty/grpc/install"

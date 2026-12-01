@@ -12,6 +12,9 @@ install(FILES "${PROJECT_SOURCE_DIR}/deploy/systemd/robot-manager.service"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
 
 if(ROBOT_ENABLE_EFORT)
+  set_target_properties(robot-manager robotsh PROPERTIES
+    BUILD_RPATH "${EFORT_SDK_ROOT}/lib"
+    INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/robot-manager")
   install(
     FILES
       "${EFORT_SDK_ROOT}/lib/libEftSdk.so"

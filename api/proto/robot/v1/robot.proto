@@ -4,17 +4,38 @@ package robot.v1;
 
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
+import "robot/v1/common.proto";
+import "robot/v1/lease.proto";
 
 service RobotControlService {
-  // 租约将“谁可以写控制器”与网络连接解耦；所有会改变机器人状态的命令
-  // 都须携带有效 lease_id。
+  // AcquireControlLease grants a writer lease. AcquireApiControl and PowerOn
+  // are separate controller actions. Stop can be submitted without a lease.
   rpc AcquireControlLease(AcquireControlLeaseRequest)
       returns (ControlLease);
   rpc RenewControlLease(RenewControlLeaseRequest) returns (ControlLease);
   rpc ReleaseControlLease(ReleaseControlLeaseRequest)
       returns (google.protobuf.Empty);
+  rpc QueryLease(QueryLeaseRequest) returns (ControlLease);
 
-  rpc SubmitCommand(CommandRequest) returns (CommandAccepted);
+  // Each action returns the accepted command ID. GetCommand reports completion.
+  rpc MoveJ(MoveJRequest) returns (CommandAccepted);
+  rpc MoveL(MoveLRequest) returns (CommandAccepted);
+  rpc MoveC(MoveCRequest) returns (CommandAccepted);
+  rpc Hold(CommandContext) returns (CommandAccepted);
+  rpc Resume(CommandContext) returns (CommandAccepted);
+  rpc Stop(StopRequest) returns (CommandAccepted);
+  rpc Jog(JogRequest) returns (CommandAccepted);
+  rpc SetSpeed(SetSpeedRequest) returns (CommandAccepted);
+  rpc ClearFault(CommandContext) returns (CommandAccepted);
+  rpc WriteDO(WriteDORequest) returns (CommandAccepted);
+  rpc LoadProgram(LoadProgramRequest) returns (CommandAccepted);
+  rpc StartProgram(CommandContext) returns (CommandAccepted);
+  rpc StopProgram(CommandContext) returns (CommandAccepted);
+  rpc AcquireApiControl(CommandContext) returns (CommandAccepted);
+  rpc ReleaseApiControl(CommandContext) returns (CommandAccepted);
+  rpc PowerOn(CommandContext) returns (CommandAccepted);
+  rpc PowerOff(CommandContext) returns (CommandAccepted);
+
   rpc GetCommand(GetCommandRequest) returns (Command);
   rpc GetState(GetStateRequest) returns (RobotState);
   rpc StreamState(StreamStateRequest) returns (stream RobotState);
@@ -23,69 +44,33 @@ service RobotControlService {
   rpc ReadDigitalOutput(ReadDigitalIoRequest) returns (DigitalIoValue);
 }
 
-message AcquireControlLeaseRequest {
-  string robot_id = 1;
-  string client_id = 2;
-}
-
-message RenewControlLeaseRequest {
+// Shared identity, retry key and execution budget for a single logical command.
+message CommandContext {
   string robot_id = 1;
   string client_id = 2;
   string lease_id = 3;
+  string idempotency_key = 4;  // Reuse only when retrying this logical action.
+  int64 timeout_ms = 5;        // Zero selects the server default (30000 ms).
 }
 
-message ReleaseControlLeaseRequest {
-  string robot_id = 1;
-  string client_id = 2;
-  string lease_id = 3;
+message MoveJRequest {
+  JointTarget target = 1;
+  JointMotionProfile profile = 2;
+  CommandContext context = 3;
 }
 
-message ControlLease {
-  string lease_id = 1;
-  string client_id = 2;
-  int64 expires_in_ms = 3;
+message MoveLRequest {
+  CartesianTarget target = 1;
+  CartesianMotionProfile profile = 2;
+  CommandContext context = 3;
 }
 
-message JointPosition {
-  repeated double degrees = 1;
-}
-
-message CartesianPose {
-  double x_mm = 1;
-  double y_mm = 2;
-  double z_mm = 3;
-  double a_deg = 4;
-  double b_deg = 5;
-  double c_deg = 6;
-  int32 configuration = 7;
-  int32 joint_1_turn = 8;
-  int32 joint_4_turn = 9;
-  int32 joint_6_turn = 10;
-}
-
-message MoveJ {
-  JointPosition target = 1;
-  int32 speed_percent = 2;
-  double blend = 3;
-  string tool_name = 4;
-  string work_object_name = 5;
-}
-
-message MoveL {
-  CartesianPose target = 1;
-  int32 speed_mm_per_second = 2;
-  double blend_mm = 3;
-  string tool_name = 4;
-  string work_object_name = 5;
-}
-
-message MoveC {
-  CartesianPose via = 1;
-  CartesianPose target = 2;
-  int32 speed_mm_per_second = 3;
-  double blend_mm = 4;
-  string tool_name = 5;
-  string work_object_name = 6;
+message MoveCRequest {
+  // Both points must use the same tool and work object.
+  CartesianTarget via = 1;
+  CartesianTarget end = 2;
+  CartesianMotionProfile profile = 3;
+  CommandContext context = 4;
 }
 
 enum StopMode {
@@ -95,16 +80,10 @@ enum StopMode {
   STOP_MODE_POWER_OFF_REQUEST = 3;
 }
 
-message Stop { StopMode mode = 1; }
-
-message SetGlobalSpeed { uint32 ratio = 1; }
-
-message WriteDigitalOutput {
-  uint32 index = 1;
-  bool value = 2;
+message StopRequest {
+  StopMode mode = 1;
+  CommandContext context = 2;
 }
-
-message Program { string name = 1; }
 
 enum JogFrame {
   JOG_FRAME_UNSPECIFIED = 0;
@@ -115,47 +94,30 @@ enum JogFrame {
   JOG_FRAME_WORLD = 5;
 }
 
-message Jog {
-  JogFrame frame = 1;
-  uint32 axis = 2;
-  int32 direction = 3;
-  // While true, send a new command with a new idempotency_key before the
-  // configured jog watchdog expires. A retry with the same key does not
-  // refresh the watchdog.
-  bool start = 4;
+message JogRequest {
+  reserved 1;
+  CommandContext context = 2;
+  JogFrame frame = 3;
+  uint32 axis = 4;
+  int32 direction = 5;  // -1 or 1.
+  // While jogging, each watchdog heartbeat is a new logical command with its own key.
+  bool start = 6;
 }
 
-message NoPayload {}
+message SetSpeedRequest {
+  uint32 ratio = 1;
+  CommandContext context = 2;
+}
 
-message CommandRequest {
-  // 一次请求只允许携带 oneof 中的一种命令，服务端转换为厂商无关的领域命令。
-  string robot_id = 1;
-  string client_id = 2;
-  string lease_id = 3;
-  // Unique per logical command. Periodic jog heartbeats are distinct logical
-  // commands and therefore require distinct keys.
-  string idempotency_key = 4;
-  int64 timeout_ms = 5;
+message WriteDORequest {
+  uint32 index = 1;
+  bool value = 2;
+  CommandContext context = 3;
+}
 
-  oneof command {
-    NoPayload acquire_control = 10;
-    NoPayload release_control = 11;
-    NoPayload power_on = 12;
-    NoPayload power_off = 13;
-    NoPayload clear_fault = 14;
-    SetGlobalSpeed set_global_speed = 15;
-    MoveJ move_j = 16;
-    MoveL move_l = 17;
-    MoveC move_c = 18;
-    NoPayload hold = 19;
-    NoPayload resume = 20;
-    Stop stop = 21;
-    Jog jog = 22;
-    WriteDigitalOutput write_digital_output = 23;
-    Program load_program = 24;
-    NoPayload start_program = 25;
-    NoPayload stop_program = 26;
-  }
+message LoadProgramRequest {
+  string name = 1;
+  CommandContext context = 2;
 }
 
 message CommandAccepted { uint64 command_id = 1; }
@@ -179,8 +141,8 @@ enum CommandState {
 message Command {
   uint64 command_id = 1;
   CommandState state = 2;
-  string error_message = 3;
-  int32 vendor_error_code = 4;
+  reserved 3, 4;
+  Status result = 5;  // Present when the command has reached a terminal state.
 }
 
 message GetStateRequest { string robot_id = 1; }

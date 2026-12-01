@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package robot.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// The server configures the lease TTL for this robot.
+message AcquireControlLeaseRequest {
+  string robot_id = 1;
+  string client_id = 2;
+}
+
+message RenewControlLeaseRequest {
+  string robot_id = 1;
+  string client_id = 2;
+  string lease_id = 3;
+}
+
+message ReleaseControlLeaseRequest {
+  string robot_id = 1;
+  string client_id = 2;
+  string lease_id = 3;
+}
+
+// Read the caller's active lease without extending it.
+message QueryLeaseRequest {
+  string robot_id = 1;
+  string client_id = 2;
+  string lease_id = 3;
+}
+
+message ControlLease {
+  string lease_id = 1;
+  string client_id = 2;
+  int64 expires_in_ms = 3;                  // Remaining lifetime at the server.
+  google.protobuf.Timestamp expires_at = 4;  // UTC, for display and logging.
+}

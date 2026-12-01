@@ -1,0 +1,1 @@
+hf_add_robot_command(clear_fault ClearFault)

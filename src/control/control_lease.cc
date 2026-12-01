@@ -15,8 +15,8 @@ StatusOr<ControlLease> ControlLeaseManager::Acquire(
     return Status(StatusCode::kInvalidArgument, "client_id is required");
   }
 
-  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto now = std::chrono::steady_clock::now();
   if (IsActiveLocked(now)) {
     return Status(StatusCode::kAlreadyExists,
                   "another client holds the control lease");
@@ -26,21 +26,30 @@ StatusOr<ControlLease> ControlLeaseManager::Acquire(
   active_.id =
       "lease-" + std::to_string(timestamp) + "-" + std::to_string(next_id_++);
   active_.client_id = client_id;
-  active_.expires_at = now + lease_ttl_;
+  RefreshExpirationLocked(now);
   has_active_ = true;
   return active_;
 }
 
 StatusOr<ControlLease> ControlLeaseManager::Renew(
     const std::string& lease_id, const std::string& client_id) {
-  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!IsActiveLocked(now) || active_.id != lease_id ||
-      active_.client_id != client_id) {
+  const auto now = std::chrono::steady_clock::now();
+  if (!IsOwnerLocked(lease_id, client_id, now)) {
     return Status(StatusCode::kPermissionDenied,
                   "control lease is invalid or expired");
   }
-  active_.expires_at = now + lease_ttl_;
+  RefreshExpirationLocked(now);
+  return active_;
+}
+
+StatusOr<ControlLease> ControlLeaseManager::Query(
+    const std::string& lease_id, const std::string& client_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!IsOwnerLocked(lease_id, client_id, std::chrono::steady_clock::now())) {
+    return Status(StatusCode::kPermissionDenied,
+                  "control lease is invalid or expired");
+  }
   return active_;
 }
 
@@ -59,15 +68,26 @@ Status ControlLeaseManager::Release(const std::string& lease_id,
 
 bool ControlLeaseManager::IsValid(const std::string& lease_id,
                                   const std::string& client_id) const {
-  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
-  return IsActiveLocked(now) && active_.id == lease_id &&
-         active_.client_id == client_id;
+  return IsOwnerLocked(lease_id, client_id, std::chrono::steady_clock::now());
 }
 
 bool ControlLeaseManager::IsActiveLocked(
     std::chrono::steady_clock::time_point now) const {
   return has_active_ && now < active_.expires_at;
+}
+
+bool ControlLeaseManager::IsOwnerLocked(
+    const std::string& lease_id, const std::string& client_id,
+    std::chrono::steady_clock::time_point now) const {
+  return IsActiveLocked(now) && active_.id == lease_id &&
+         active_.client_id == client_id;
+}
+
+void ControlLeaseManager::RefreshExpirationLocked(
+    std::chrono::steady_clock::time_point now) {
+  active_.expires_at = now + lease_ttl_;
+  active_.expires_at_utc = std::chrono::system_clock::now() + lease_ttl_;
 }
 
 }  // namespace robot

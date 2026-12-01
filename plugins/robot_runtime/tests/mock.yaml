@@ -1,0 +1,40 @@
+schema_version: 1
+
+service:
+  instance_id: ${robot_id}
+  state_poll_ms: 50
+  state_stale_after_ms: 500
+  command_queue_capacity: 16
+  command_history_capacity: 4096
+
+robot:
+  id: ${robot_id}
+  driver: mock
+  address: mock://plugin-test
+  model: generic-mock
+  axis_count: 6
+  verify_sdk_version: true
+  sdk_debug_logging: false
+
+control_lease:
+  ttl_ms: 3000
+  jog_heartbeat_timeout_ms: 300
+
+limits:
+  motion_enabled: true
+  program_execution_enabled: true
+  maximum_joint_speed_percent: 20
+  maximum_linear_speed_mm_per_second: 500
+  writable_digital_outputs: [7]
+  approved_programs: [plugin-test]
+  joint_limits_deg: ["-10:10", "-10:10", "-10:10", "-10:10", "-10:10", "-10:10"]
+  cartesian_workspace:
+    frame: wobj0
+    x_mm: "-10:10"
+    y_mm: "-10:10"
+    z_mm: "-10:10"
+
+transport:
+  grpc:
+    listen: ${endpoint}
+    allow_insecure_loopback: true

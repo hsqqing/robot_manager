@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "workflow_id": "json-example",
+  "revision": 3,
+  "plugins": [],
+  "nodes": [
+    {
+      "id": "source0",
+      "type": "demo.source",
+      "execution_mode": "streaming",
+      "parameters": {
+        "limit": 10
+      }
+    },
+    {
+      "id": "source1",
+      "type": "demo.source",
+      "execution_mode": "streaming",
+      "parameters": {
+        "limit": 10
+      }
+    },
+    {
+      "id": "sink",
+      "type": "demo.sink",
+      "execution_mode": "streaming",
+      "depends_on": [
+        {
+          "node": "source1",
+          "condition": "started"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "node": "source1",
+        "port": "out"
+      },
+      "to": {
+        "node": "sink",
+        "port": "in"
+      },
+      "caps": [
+        "text/plain"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 8
+      }
+    },
+    {
+      "from": {
+        "node": "source2",
+        "port": "out"
+      },
+      "to": {
+        "node": "sink",
+        "port": "in"
+      },
+      "caps": [
+        "text/plain"
+      ],
+      "queue": {
+        "backpressure": "block",
+        "capacity": 8
+      }
+    }
+  ],
+  "completion": {
+    "op": "all",
+    "idle_timeout_ms": 0,
+    "conditions": [
+      {
+        "kind": "task_verified",
+        "task_ids": [
+          "sink"
+        ]
+      }
+    ]
+  }
+}

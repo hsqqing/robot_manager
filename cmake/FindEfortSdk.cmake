@@ -60,6 +60,11 @@ if(EfortSdk_FOUND AND NOT TARGET EfortSdk::EfortSdk)
     EfortSdk::EfortSdk
     PROPERTIES
       IMPORTED_LOCATION "${EFORT_SDK_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${EFORT_SDK_INCLUDE_DIR}"
-      INTERFACE_LINK_LIBRARIES "${EFORT_RUNTIME_LIBRARIES}")
+      INTERFACE_INCLUDE_DIRECTORIES "${EFORT_SDK_INCLUDE_DIR}")
+  # The SDK's own RUNPATH points to the vendor's build machine. Keep its
+  # companion libraries as direct dependencies so the consumer's RUNPATH applies.
+  target_link_libraries(EfortSdk::EfortSdk INTERFACE
+    "-Wl,--push-state,--no-as-needed"
+    ${EFORT_RUNTIME_LIBRARIES}
+    "-Wl,--pop-state")
 endif()

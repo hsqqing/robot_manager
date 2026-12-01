@@ -34,32 +34,21 @@ robot-manager
                           └─ 机器人控制器
 ```
 
-完整接口定义位于 [`api/proto/robot/v1/robot_control.proto`](../api/proto/robot/v1/robot_control.proto)。当前服务实例对应一台机器人，一个实例只接受配置文件中 `robot.id` 对应的 `robot_id`。
+接口定义位于 [`api/proto/robot/v1/`](../api/proto/robot/v1/)。`robot.proto` 定义 gRPC 服务，`common.proto` 定义共享位置、运动目标、运动参数和执行结果，`lease.proto` 定义控制租约消息。当前服务实例对应一台机器人，一个实例只接受配置文件中 `robot.id` 对应的 `robot_id`。
 
 ## 2. 服务能力概览
 
-| 能力              | gRPC 接口                                    | 是否需要控制租约 |
-| ----------------- | -------------------------------------------- | ---------------- |
-| 获取控制租约      | `AcquireControlLease`                      | 否               |
-| 续租              | `RenewControlLease`                        | 当前租约身份     |
-| 释放租约          | `ReleaseControlLease`                      | 当前租约身份     |
-| 获取机器人状态    | `GetState`                                 | 否               |
-| 持续订阅状态      | `StreamState`                              | 否               |
-| 读取报警          | `ReadAlarms`                               | 否               |
-| 读取数字输入/输出 | `ReadDigitalInput` / `ReadDigitalOutput` | 否               |
-| 提交控制命令      | `SubmitCommand`                            | 大多数命令需要   |
-| 查询命令结果      | `GetCommand`                               | 否               |
-
-通过 `SubmitCommand` 支持以下命令：
-
-- 获取/释放机器人 API 控制权；
-- 上电、下电、清除普通报警；
-- 设置全局速度；
-- MoveJ、MoveL、MoveC；
-- Hold、Resume、Stop；
-- Jog 点动；
-- 写数字输出；
-- 加载、启动、停止控制器程序。
+| 能力 | gRPC 接口 | 控制租约 |
+| --- | --- | --- |
+| 获取控制租约 | `AcquireControlLease` | 无需预先获取 |
+| 查询、续租和释放自己的租约 | `QueryLease`、`RenewControlLease`、`ReleaseControlLease` | 当前租约身份 |
+| 读取状态、订阅状态和读取报警 | `GetState`、`StreamState`、`ReadAlarms` | 无需 |
+| 读取数字输入和输出 | `ReadDigitalInput`、`ReadDigitalOutput` | 无需 |
+| API 控制权、电源和故障复位 | `AcquireApiControl`、`ReleaseApiControl`、`PowerOn`、`PowerOff`、`ClearFault` | 需要 |
+| 运动和速度 | `MoveJ`、`MoveL`、`MoveC`、`Jog`、`SetSpeed` | 需要 |
+| 暂停、恢复和停止 | `Hold`、`Resume`、`Stop` | 仅 `Stop` 允许无有效租约 |
+| 数字输出和程序 | `WriteDO`、`LoadProgram`、`StartProgram`、`StopProgram` | 需要 |
+| 查询命令结果 | `GetCommand` | 无需 |
 
 ## 3. 启动服务
 
@@ -174,7 +163,7 @@ journalctl -u robot-manager -f
 
 ### 4.1 每条命令都要有幂等键
 
-`SubmitCommand` 要求：
+每个动作通过 `CommandContext` 提交目标机器人、客户端身份、租约和执行参数。字段要求如下。
 
 - `client_id` 非空；
 - `idempotency_key` 非空；
@@ -208,6 +197,16 @@ Jog 的心跳请求必须使用新的幂等键。重复发送相同幂等键不�
 4. 所有需要租约的命令带上 `lease_id`；
 5. 工作结束后调用 `ReleaseControlLease`。
 
+```python
+current = stub.QueryLease(
+    lease_pb2.QueryLeaseRequest(robot_id=ROBOT_ID, client_id=CLIENT_ID, lease_id=lease_id),
+    timeout=5,
+)
+print(current.expires_in_ms, current.expires_at.ToJsonString())
+```
+
+`QueryLease` 接收自己的 `robot_id`、`client_id`、`lease_id`，读取当前有效期。查询不会延长租约。续租调度使用 `expires_in_ms`，日志和界面可以显示 UTC 时间戳 `expires_at`。
+
 如果租约过期：
 
 - 新命令会被拒绝；
@@ -215,15 +214,9 @@ Jog 的心跳请求必须使用新的幂等键。重复发送相同幂等键不�
 - 正在执行的运动会由服务请求受控停止；
 - Jog 会因为租约或 heartbeat 超时而停止。
 
-### 4.3 接受命令不等于动作完成
+### 4.3 查询命令的执行结果
 
-`SubmitCommand` 成功只表示命令进入了服务队列：
-
-```text
-SubmitCommand → command_id
-```
-
-上层应用必须使用 `GetCommand` 查询最终状态。MoveJ、MoveL、MoveC 和 `start_program` 会等状态轮询确认动作完成后才变为 `SUCCEEDED`。
+动作 RPC 成功后，`CommandAccepted.command_id` 标识已入队的命令。应用用它调用 `GetCommand`。命令进入终态时，`Command.result` 包含标准 gRPC 状态码 `code`、错误详情 `message` 和厂商错误码 `vendor_code`。以 `Command.state` 判断成功、失败、取消、超时和停止。对于 MoveJ、MoveL、MoveC 和 StartProgram，执行器等状态轮询确认动作完成后才报告 `SUCCEEDED`。
 
 ### 4.4 不要并发提交多个运动命令
 
@@ -240,21 +233,21 @@ GetState，确认服务和机器人状态
    ↓
 AcquireControlLease
    ↓
-SubmitCommand(acquire_control)
+AcquireApiControl
    ↓
-SubmitCommand(power_on)
+PowerOn
    ↓
-SubmitCommand(set_global_speed，可选)
+SetSpeed（可选）
    ↓
-SubmitCommand(move_j / move_l / move_c)
+MoveJ / MoveL / MoveC
    ↓
 GetCommand，等待 SUCCEEDED/FAILED/STOPPED/TIMED_OUT
    ↓
-必要时 SubmitCommand(stop)
+必要时 Stop
    ↓
-SubmitCommand(power_off，可选)
+PowerOff（可选）
    ↓
-SubmitCommand(release_control)
+ReleaseApiControl
    ↓
 ReleaseControlLease
 ```
@@ -280,15 +273,22 @@ mkdir -p /tmp/robot_manager_python
 python -m grpc_tools.protoc \
   -I api/proto \
   --python_out=/tmp/robot_manager_python \
+  api/proto/robot/v1/common.proto \
+  api/proto/robot/v1/lease.proto \
+  api/proto/robot/v1/robot.proto
+python -m grpc_tools.protoc \
+  -I api/proto \
   --grpc_python_out=/tmp/robot_manager_python \
-  api/proto/robot/v1/robot_control.proto
+  api/proto/robot/v1/robot.proto
 ```
 
 生成的文件包括：
 
 ```text
-/tmp/robot_manager_python/robot/v1/robot_control_pb2.py
-/tmp/robot_manager_python/robot/v1/robot_control_pb2_grpc.py
+/tmp/robot_manager_python/robot/v1/common_pb2.py
+/tmp/robot_manager_python/robot/v1/lease_pb2.py
+/tmp/robot_manager_python/robot/v1/robot_pb2.py
+/tmp/robot_manager_python/robot/v1/robot_pb2_grpc.py
 ```
 
 客户端运行时需要把生成目录加入 `PYTHONPATH`：
@@ -336,8 +336,9 @@ import time
 
 import grpc
 
-from robot.v1 import robot_control_pb2 as pb
-from robot.v1 import robot_control_pb2_grpc as pb_grpc
+from robot.v1 import common_pb2, lease_pb2
+from robot.v1 import robot_pb2 as pb
+from robot.v1 import robot_pb2_grpc as pb_grpc
 
 
 ENDPOINT = "127.0.0.1:50051"
@@ -356,10 +357,7 @@ def wait_command(stub, command_id, timeout_seconds=40):
             timeout=5,
         )
         state_name = pb.CommandState.Name(response.state)
-        print(
-            f"command={response.command_id} state={state_name} "
-            f"message={response.error_message!r}"
-        )
+        print(f"command={response.command_id} state={state_name}")
 
         if response.state in (
             pb.COMMAND_STATE_SUCCEEDED,
@@ -368,21 +366,22 @@ def wait_command(stub, command_id, timeout_seconds=40):
             pb.COMMAND_STATE_TIMED_OUT,
             pb.COMMAND_STATE_STOPPED,
         ):
+            if not response.HasField("result"):
+                raise RuntimeError(f"missing execution result for command {command_id}")
+            print(f"code={response.result.code} message={response.result.message!r}")
             return response
         time.sleep(0.1)
     raise TimeoutError(f"command {command_id} did not finish")
 
 
-def submit_command(stub, lease_id, key, **command_field):
-    request = pb.CommandRequest(
+def command_context(lease_id, key, timeout_ms=30000):
+    return pb.CommandContext(
         robot_id=ROBOT_ID,
         client_id=CLIENT_ID,
         lease_id=lease_id,
         idempotency_key=key,
-        timeout_ms=30000,
-        **command_field,
+        timeout_ms=timeout_ms,
     )
-    return stub.SubmitCommand(request, timeout=5)
 
 
 def wait_state(stub, predicate, timeout_seconds=5):
@@ -415,7 +414,7 @@ def main():
             raise RuntimeError("robot is disconnected or state is stale")
 
         lease = stub.AcquireControlLease(
-            pb.AcquireControlLeaseRequest(
+            lease_pb2.AcquireControlLeaseRequest(
                 robot_id=ROBOT_ID,
                 client_id=CLIENT_ID,
             ),
@@ -424,60 +423,52 @@ def main():
         lease_id = lease.lease_id
         print(f"lease={lease_id} expires_in_ms={lease.expires_in_ms}")
 
-        accepted = submit_command(
-            stub,
-            lease_id,
-            "hmi-01-acquire-control-0001",
-            acquire_control=pb.NoPayload(),
+        accepted = stub.AcquireApiControl(
+            command_context(lease_id, "hmi-01-acquire-control-0001"), timeout=5
         )
-        result = wait_command(stub, accepted.command_id)
-        if result.state != pb.COMMAND_STATE_SUCCEEDED:
+        record = wait_command(stub, accepted.command_id)
+        if record.state != pb.COMMAND_STATE_SUCCEEDED:
             raise RuntimeError(
-                f"acquire_control failed: {result.error_message}"
+                f"acquire_control failed: {record.result.message}"
             )
         # Command completion and the next state-poll update are separate
         # events. Wait until the published snapshot shows API control.
         wait_state(stub, lambda current: current.api_control)
 
-        accepted = submit_command(
-            stub,
-            lease_id,
-            "hmi-01-power-on-0001",
-            power_on=pb.NoPayload(),
+        accepted = stub.PowerOn(
+            command_context(lease_id, "hmi-01-power-on-0001"), timeout=5
         )
-        result = wait_command(stub, accepted.command_id)
-        if result.state != pb.COMMAND_STATE_SUCCEEDED:
-            raise RuntimeError(f"power_on failed: {result.error_message}")
+        record = wait_command(stub, accepted.command_id)
+        if record.state != pb.COMMAND_STATE_SUCCEEDED:
+            raise RuntimeError(f"power_on failed: {record.result.message}")
         wait_state(stub, lambda current: current.servo_on)
 
-        accepted = submit_command(
-            stub,
-            lease_id,
-            "hmi-01-speed-0001",
-            set_global_speed=pb.SetGlobalSpeed(ratio=10),
-        )
-        result = wait_command(stub, accepted.command_id)
-        if result.state != pb.COMMAND_STATE_SUCCEEDED:
-            raise RuntimeError(f"set speed failed: {result.error_message}")
-
-        move = pb.MoveJ(
-            target=pb.JointPosition(
-                degrees=[0.0, -20.0, 30.0, 0.0, 45.0, 0.0]
+        accepted = stub.SetSpeed(
+            pb.SetSpeedRequest(
+                context=command_context(lease_id, "hmi-01-speed-0001"),
+                ratio=10,
             ),
-            speed_percent=10,
-            blend=0.0,
-            tool_name="tool0",
-            work_object_name="wobj0",
+            timeout=5,
         )
-        accepted = submit_command(
-            stub,
-            lease_id,
-            "hmi-01-movej-0001",
-            move_j=move,
+        record = wait_command(stub, accepted.command_id)
+        if record.state != pb.COMMAND_STATE_SUCCEEDED:
+            raise RuntimeError(f"set speed failed: {record.result.message}")
+
+        move = pb.MoveJRequest(
+            context=command_context(lease_id, "hmi-01-movej-0001"),
+            target=common_pb2.JointTarget(
+                position=common_pb2.JointPosition(
+                    degrees=[0.0, -20.0, 30.0, 0.0, 45.0, 0.0]
+                ),
+                tool_name="tool0",
+                work_object_name="wobj0",
+            ),
+            profile=common_pb2.JointMotionProfile(speed_percent=10, blend=0.0),
         )
-        result = wait_command(stub, accepted.command_id, timeout_seconds=60)
-        if result.state != pb.COMMAND_STATE_SUCCEEDED:
-            raise RuntimeError(f"MoveJ failed: {result.error_message}")
+        accepted = stub.MoveJ(move, timeout=5)
+        record = wait_command(stub, accepted.command_id, timeout_seconds=60)
+        if record.state != pb.COMMAND_STATE_SUCCEEDED:
+            raise RuntimeError(f"MoveJ failed: {record.result.message}")
 
         print("MoveJ completed")
 
@@ -497,28 +488,26 @@ def main():
                     pb.GetStateRequest(robot_id=ROBOT_ID), timeout=2
                 )
                 if current.moving or current.program_running:
-                    accepted = submit_command(
-                        stub,
-                        lease_id,
-                        "hmi-01-cleanup-stop-0001",
-                        stop=pb.Stop(mode=pb.STOP_MODE_CONTROLLED),
+                    accepted = stub.Stop(
+                        pb.StopRequest(
+                            context=command_context(lease_id, "hmi-01-cleanup-stop-0001"),
+                            mode=pb.STOP_MODE_CONTROLLED,
+                        ),
+                        timeout=5,
                     )
                     wait_command(stub, accepted.command_id, timeout_seconds=10)
             except grpc.RpcError:
                 pass
             try:
-                accepted = submit_command(
-                    stub,
-                    lease_id,
-                    "hmi-01-release-control-command-0001",
-                    release_control=pb.NoPayload(),
+                accepted = stub.ReleaseApiControl(
+                    command_context(lease_id, "hmi-01-release-control-command-0001"), timeout=5
                 )
                 wait_command(stub, accepted.command_id, timeout_seconds=10)
             except grpc.RpcError:
                 pass
             try:
                 stub.ReleaseControlLease(
-                    pb.ReleaseControlLeaseRequest(
+                    lease_pb2.ReleaseControlLeaseRequest(
                         robot_id=ROBOT_ID,
                         client_id=CLIENT_ID,
                         lease_id=lease_id,
@@ -557,7 +546,7 @@ def renew_loop(stub, robot_id, client_id, lease_id, stop_event):
     while not stop_event.wait(1.0):
         try:
             lease = stub.RenewControlLease(
-                pb.RenewControlLeaseRequest(
+                lease_pb2.RenewControlLeaseRequest(
                     robot_id=robot_id,
                     client_id=client_id,
                     lease_id=lease_id,
@@ -589,7 +578,7 @@ renew_thread.join(timeout=2)
 
 ## 9. 各类命令示例
 
-以下代码假设已经创建：
+下列片段沿用第 7 节的导入、`command_context` 和 `wait_command`。先创建 stub 并取得租约。
 
 ```python
 channel = grpc.insecure_channel("127.0.0.1:50051")
@@ -600,16 +589,8 @@ lease_id = "从 AcquireControlLease 返回的 lease_id"
 ### 9.1 获取和释放 API 控制权
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-acquire-001",
-        timeout_ms=10000,
-        acquire_control=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.AcquireApiControl(
+    command_context(lease_id, "client-001-acquire-001", 10000), timeout=5
 )
 result = wait_command(stub, accepted.command_id)
 ```
@@ -617,21 +598,13 @@ result = wait_command(stub, accepted.command_id)
 释放控制权：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-release-001",
-        timeout_ms=10000,
-        release_control=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.ReleaseApiControl(
+    command_context(lease_id, "client-001-release-001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 
 stub.ReleaseControlLease(
-    pb.ReleaseControlLeaseRequest(
+    lease_pb2.ReleaseControlLeaseRequest(
         robot_id=ROBOT_ID,
         client_id=CLIENT_ID,
         lease_id=lease_id,
@@ -644,30 +617,14 @@ stub.ReleaseControlLease(
 
 ```python
 # 上电
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-power-on-001",
-        timeout_ms=10000,
-        power_on=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.PowerOn(
+    command_context(lease_id, "client-001-power-on-001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 
 # 下电
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-power-off-001",
-        timeout_ms=10000,
-        power_off=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.PowerOff(
+    command_context(lease_id, "client-001-power-off-001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 ```
@@ -675,14 +632,10 @@ wait_command(stub, accepted.command_id)
 ### 9.3 设置全局速度
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-speed-001",
-        timeout_ms=10000,
-        set_global_speed=pb.SetGlobalSpeed(ratio=10),
+accepted = stub.SetSpeed(
+    pb.SetSpeedRequest(
+        context=command_context(lease_id, "client-001-speed-001", 10000),
+        ratio=10,
     ),
     timeout=5,
 )
@@ -694,27 +647,19 @@ wait_command(stub, accepted.command_id)
 ### 9.4 MoveJ
 
 ```python
-move = pb.MoveJ(
-    target=pb.JointPosition(
-        degrees=[10.0, -15.0, 25.0, 0.0, 40.0, 5.0]
+move = pb.MoveJRequest(
+    context=command_context(lease_id, "client-001-movej-002", 60000),
+    target=common_pb2.JointTarget(
+        position=common_pb2.JointPosition(
+            degrees=[10.0, -15.0, 25.0, 0.0, 40.0, 5.0]
+        ),
+        tool_name="tool0",
+        work_object_name="wobj0",
     ),
-    speed_percent=10,
-    blend=0.0,
-    tool_name="tool0",
-    work_object_name="wobj0",
+    profile=common_pb2.JointMotionProfile(speed_percent=10, blend=0.0),
 )
 
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-movej-002",
-        timeout_ms=60000,
-        move_j=move,
-    ),
-    timeout=5,
-)
+accepted = stub.MoveJ(move, timeout=5)
 result = wait_command(stub, accepted.command_id, timeout_seconds=70)
 ```
 
@@ -730,36 +675,28 @@ MoveJ 要求：
 ### 9.5 MoveL
 
 ```python
-move = pb.MoveL(
-    target=pb.CartesianPose(
-        x_mm=450.0,
-        y_mm=0.0,
-        z_mm=550.0,
-        a_deg=180.0,
-        b_deg=0.0,
-        c_deg=180.0,
-        configuration=0,
-        joint_1_turn=0,
-        joint_4_turn=0,
-        joint_6_turn=0,
+move = pb.MoveLRequest(
+    context=command_context(lease_id, "client-001-movel-001", 60000),
+    target=common_pb2.CartesianTarget(
+        pose=common_pb2.CartesianPose(
+            x_mm=450.0,
+            y_mm=0.0,
+            z_mm=550.0,
+            a_deg=180.0,
+            b_deg=0.0,
+            c_deg=180.0,
+            configuration=0,
+            joint_1_turn=0,
+            joint_4_turn=0,
+            joint_6_turn=0,
+        ),
+        tool_name="tool0",
+        work_object_name="wobj0",
     ),
-    speed_mm_per_second=50,
-    blend_mm=0.0,
-    tool_name="tool0",
-    work_object_name="wobj0",
+    profile=common_pb2.CartesianMotionProfile(speed_mm_per_second=50, blend_mm=0.0),
 )
 
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-movel-001",
-        timeout_ms=60000,
-        move_l=move,
-    ),
-    timeout=5,
-)
+accepted = stub.MoveL(move, timeout=5)
 wait_command(stub, accepted.command_id, timeout_seconds=70)
 ```
 
@@ -787,60 +724,48 @@ limits:
 ### 9.6 MoveC
 
 ```python
-move = pb.MoveC(
-    via=pb.CartesianPose(
-        x_mm=400.0,
-        y_mm=100.0,
-        z_mm=500.0,
-        a_deg=180.0,
-        b_deg=0.0,
-        c_deg=180.0,
+move = pb.MoveCRequest(
+    context=command_context(lease_id, "client-001-movec-001", 60000),
+    via=common_pb2.CartesianTarget(
+        pose=common_pb2.CartesianPose(
+            x_mm=400.0,
+            y_mm=100.0,
+            z_mm=500.0,
+            a_deg=180.0,
+            b_deg=0.0,
+            c_deg=180.0,
+        ),
+        tool_name="tool0",
+        work_object_name="wobj0",
     ),
-    target=pb.CartesianPose(
-        x_mm=450.0,
-        y_mm=0.0,
-        z_mm=500.0,
-        a_deg=180.0,
-        b_deg=0.0,
-        c_deg=180.0,
+    end=common_pb2.CartesianTarget(
+        pose=common_pb2.CartesianPose(
+            x_mm=450.0,
+            y_mm=0.0,
+            z_mm=500.0,
+            a_deg=180.0,
+            b_deg=0.0,
+            c_deg=180.0,
+        ),
+        tool_name="tool0",
+        work_object_name="wobj0",
     ),
-    speed_mm_per_second=50,
-    blend_mm=0.0,
-    tool_name="tool0",
-    work_object_name="wobj0",
+    profile=common_pb2.CartesianMotionProfile(speed_mm_per_second=50, blend_mm=0.0),
 )
 
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-movec-001",
-        timeout_ms=60000,
-        move_c=move,
-    ),
-    timeout=5,
-)
+accepted = stub.MoveC(move, timeout=5)
 wait_command(stub, accepted.command_id, timeout_seconds=70)
 ```
 
-`via` 和 `target` 都必须在配置的 Cartesian workspace 内，并且会分别经过 EFORT SDK 的目标检查。
+`via` 和 `end` 使用相同的工具和工件坐标系。两个目标都必须在配置的 Cartesian workspace 内，并且会分别经过 EFORT SDK 的目标检查。
 
 ### 9.7 Hold、Resume 和 Stop
 
 Hold：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-hold-001",
-        timeout_ms=10000,
-        hold=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.Hold(
+    command_context(lease_id, "client-001-hold-001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 ```
@@ -848,16 +773,8 @@ wait_command(stub, accepted.command_id)
 Resume：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-resume-001",
-        timeout_ms=10000,
-        resume=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.Resume(
+    command_context(lease_id, "client-001-resume-001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 ```
@@ -865,14 +782,10 @@ wait_command(stub, accepted.command_id)
 受控停止：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-stop-001",
-        timeout_ms=10000,
-        stop=pb.Stop(mode=pb.STOP_MODE_CONTROLLED),
+accepted = stub.Stop(
+    pb.StopRequest(
+        context=command_context(lease_id, "client-001-stop-001", 10000),
+        mode=pb.STOP_MODE_CONTROLLED,
     ),
     timeout=5,
 )
@@ -902,19 +815,13 @@ Jog 需要：
 开始点动：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-jog-0001",
-        timeout_ms=10000,
-        jog=pb.Jog(
-            frame=pb.JOG_FRAME_JOINT,
-            axis=1,
-            direction=1,
-            start=True,
-        ),
+accepted = stub.Jog(
+    pb.JogRequest(
+        context=command_context(lease_id, "client-001-jog-0001", 10000),
+        frame=pb.JOG_FRAME_JOINT,
+        axis=1,
+        direction=1,
+        start=True,
     ),
     timeout=5,
 )
@@ -926,19 +833,13 @@ wait_command(stub, accepted.command_id)
 停止点动：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-jog-stop-0001",
-        timeout_ms=10000,
-        jog=pb.Jog(
-            frame=pb.JOG_FRAME_JOINT,
-            axis=1,
-            direction=1,
-            start=False,
-        ),
+accepted = stub.Jog(
+    pb.JogRequest(
+        context=command_context(lease_id, "client-001-jog-stop-0001", 10000),
+        frame=pb.JOG_FRAME_JOINT,
+        axis=1,
+        direction=1,
+        start=False,
     ),
     timeout=5,
 )
@@ -981,14 +882,11 @@ limits:
 写输出：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-dout-0001",
-        timeout_ms=10000,
-        write_digital_output=pb.WriteDigitalOutput(index=0, value=True),
+accepted = stub.WriteDO(
+    pb.WriteDORequest(
+        context=command_context(lease_id, "client-001-dout-0001", 10000),
+        index=0,
+        value=True,
     ),
     timeout=5,
 )
@@ -1009,14 +907,10 @@ limits:
 加载程序：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-load-program-0001",
-        timeout_ms=30000,
-        load_program=pb.Program(name="loading-cycle-v1"),
+accepted = stub.LoadProgram(
+    pb.LoadProgramRequest(
+        context=command_context(lease_id, "client-001-load-program-0001", 30000),
+        name="loading-cycle-v1",
     ),
     timeout=5,
 )
@@ -1026,16 +920,8 @@ result = wait_command(stub, accepted.command_id)
 只有当前服务进程成功加载过的批准程序才允许启动：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-start-program-0001",
-        timeout_ms=120000,
-        start_program=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.StartProgram(
+    command_context(lease_id, "client-001-start-program-0001", 120000), timeout=5
 )
 result = wait_command(stub, accepted.command_id, timeout_seconds=130)
 ```
@@ -1043,16 +929,8 @@ result = wait_command(stub, accepted.command_id, timeout_seconds=130)
 停止程序：
 
 ```python
-accepted = stub.SubmitCommand(
-    pb.CommandRequest(
-        robot_id=ROBOT_ID,
-        client_id=CLIENT_ID,
-        lease_id=lease_id,
-        idempotency_key="client-001-stop-program-0001",
-        timeout_ms=10000,
-        stop_program=pb.NoPayload(),
-    ),
-    timeout=5,
+accepted = stub.StopProgram(
+    command_context(lease_id, "client-001-stop-program-0001", 10000), timeout=5
 )
 wait_command(stub, accepted.command_id)
 ```
@@ -1146,7 +1024,7 @@ gRPC 服务没有启用 reflection，因此 `grpcurl` 需要显式指定 proto �
 ```bash
 grpcurl -plaintext \
   -import-path api/proto \
-  -proto robot/v1/robot_control.proto \
+  -proto robot/v1/robot.proto \
   -d '{"robot_id":"er7-900-01"}' \
   127.0.0.1:50051 robot.v1.RobotControlService/GetState
 ```
@@ -1156,7 +1034,7 @@ grpcurl -plaintext \
 ```bash
 grpcurl -plaintext \
   -import-path api/proto \
-  -proto robot/v1/robot_control.proto \
+  -proto robot/v1/robot.proto \
   -d '{"robot_id":"er7-900-01","client_id":"grpcurl"}' \
   127.0.0.1:50051 robot.v1.RobotControlService/AcquireControlLease
 ```
@@ -1166,15 +1044,17 @@ grpcurl -plaintext \
 ```bash
 grpcurl -plaintext \
   -import-path api/proto \
-  -proto robot/v1/robot_control.proto \
+  -proto robot/v1/robot.proto \
   -d '{
-    "robot_id":"er7-900-01",
-    "client_id":"grpcurl",
-    "idempotency_key":"grpcurl-stop-001",
-    "timeout_ms":10000,
-    "stop":{"mode":"STOP_MODE_CONTROLLED"}
+    "context":{
+      "robot_id":"er7-900-01",
+      "client_id":"grpcurl",
+      "idempotency_key":"grpcurl-stop-001",
+      "timeout_ms":10000
+    },
+    "mode":"STOP_MODE_CONTROLLED"
   }' \
-  127.0.0.1:50051 robot.v1.RobotControlService/SubmitCommand
+  127.0.0.1:50051 robot.v1.RobotControlService/Stop
 ```
 
 `grpcurl` 适合接口联通性和状态读取测试，不建议用于生产运动控制，因为它不负责租约续期、命令重试、状态监控和异常停止。
@@ -1244,7 +1124,7 @@ stub = pb_grpc.RobotControlServiceStub(channel)
 
 ### 13.2 RPC 重试原则
 
-对于 `SubmitCommand`：
+具名动作 RPC 使用以下重试流程。
 
 1. 使用同一个 `client_id`；
 2. 使用同一个 `idempotency_key`；
@@ -1262,11 +1142,11 @@ stub = pb_grpc.RobotControlServiceStub(channel)
 Python/C++/其他上层客户端
         │
         ▼
-RobotControlService::SubmitCommand
+RobotControlService::MoveJ
         │
         ├─ 校验 mTLS 身份
         ├─ 校验 robot_id
-        └─ FromProtoCommand
+        └─ 从 MoveJRequest 的 target 和 profile 构造领域命令
               │
               ▼
 CommandExecutor::Submit
@@ -1341,7 +1221,7 @@ PollLoop ── GetMoveState / ReadState ──► 更新 RobotSnapshot
 
 ## 16. 相关源码和文档
 
-- 接口定义：[`api/proto/robot/v1/robot_control.proto`](../api/proto/robot/v1/robot_control.proto)
+- 接口定义：[`api/proto/robot/v1/`](../api/proto/robot/v1/)
 - 服务启动入口：[`apps/robot_manager/main.cc`](../apps/robot_manager/main.cc)
 - 应用执行器：[`include/robot/control/command_executor.h`](../include/robot/control/command_executor.h)
 - 命令执行实现：[`src/control/command_executor.cc`](../src/control/command_executor.cc)

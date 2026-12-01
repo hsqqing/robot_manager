@@ -1,0 +1,134 @@
+{
+  "name": "move_c",
+  "version": "1.0.0",
+  "abi": "graph_sdk/1",
+  "nodes": [
+    {
+      "type": "move_c",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 6,
+            "maxItems": 6,
+            "description": "[x,y,z,rx,ry,rz]; position mm, controller Euler angles degrees"
+          },
+          "target_from_input": {
+            "type": "string",
+            "minLength": 1
+          },
+          "profile": {
+            "type": "object",
+            "properties": {
+              "speed_mm_per_second": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              },
+              "blend_mm": {
+                "type": "number",
+                "enum": [
+                  0
+                ],
+                "description": "Discrete moves stop at the target; continuous blending requires a trajectory API."
+              }
+            },
+            "required": [
+              "speed_mm_per_second"
+            ],
+            "additionalProperties": false
+          },
+          "tool": {
+            "type": "string",
+            "minLength": 1
+          },
+          "work_object": {
+            "type": "string",
+            "minLength": 1
+          },
+          "via": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 6,
+            "maxItems": 6
+          },
+          "resource": {
+            "type": "string",
+            "minLength": 1,
+            "default": "robot",
+            "description": "Shared robot resource name"
+          },
+          "grpc": {
+            "type": "object",
+            "properties": {
+              "endpoint": {
+                "type": "string",
+                "minLength": 1
+              },
+              "robot_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Server robot ID; defaults to the resource name"
+              },
+              "lease_ttl_ms": {
+                "type": "integer",
+                "minimum": 300,
+                "maximum": 60000,
+                "default": 3000
+              },
+              "lease_renew_ms": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 20000,
+                "default": 1000,
+                "description": "Must not exceed one third of lease_ttl_ms"
+              },
+              "move_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30000,
+                "default": 30000
+              },
+              "io_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5000,
+                "default": 1000
+              }
+            },
+            "required": [
+              "endpoint"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "profile",
+          "via",
+          "grpc"
+        ],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "target"
+            ]
+          },
+          {
+            "required": [
+              "target_from_input"
+            ]
+          }
+        ]
+      },
+      "execution": "task_once",
+      "description": "One activation per pipeline run; use after for completion dependencies"
+    }
+  ]
+}

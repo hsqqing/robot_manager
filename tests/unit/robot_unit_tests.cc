@@ -142,11 +142,23 @@ void TestControlLease() {
   robot::ControlLeaseManager leases(std::chrono::milliseconds(20));
   const auto first = leases.Acquire("client-a");
   Expect(first.ok(), "first client should acquire the lease");
+  const auto owner = leases.Query(first.value().id, "client-a");
+  Expect(owner.ok() && owner.value().expires_at == first.value().expires_at &&
+             owner.value().expires_at_utc == first.value().expires_at_utc,
+         "querying an owned lease should return its original expiry");
+  Expect(leases.Query(first.value().id, "client-b").status().code() ==
+             robot::StatusCode::kPermissionDenied &&
+             leases.Query("wrong-lease", "client-a").status().code() ==
+                 robot::StatusCode::kPermissionDenied,
+         "both owner identity and lease ID should be required for a query");
   Expect(!leases.Acquire("client-b").ok(),
          "second client should not acquire an active lease");
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
   Expect(!leases.IsValid(first.value().id, "client-a"),
          "expired lease should be invalid");
+  Expect(leases.Query(first.value().id, "client-a").status().code() ==
+             robot::StatusCode::kPermissionDenied,
+         "a query should not return or renew an expired lease");
   Expect(leases.Acquire("client-b").ok(),
          "another client should acquire after expiry");
 }

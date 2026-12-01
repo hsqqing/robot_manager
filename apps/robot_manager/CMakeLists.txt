@@ -18,11 +18,6 @@ if(ROBOT_ENABLE_EFORT)
   target_link_libraries(robot-manager PRIVATE robot_efort)
   target_include_directories(robot-manager PRIVATE
     "${PROJECT_SOURCE_DIR}/src/adapters/efort")
-  set_target_properties(
-    robot-manager
-    PROPERTIES
-      BUILD_RPATH "${EFORT_SDK_ROOT}/lib"
-      INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/robot-manager")
 endif()
 if(ROBOT_ENABLE_GRPC)
   target_link_libraries(robot-manager PRIVATE robot_grpc)

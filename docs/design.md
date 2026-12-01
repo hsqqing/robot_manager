@@ -142,7 +142,9 @@ robot_manager/
 │   └── proto/
 │       └── robot/
 │           └── v1/
-│               └── robot_control.proto
+│               ├── common.proto
+│               ├── lease.proto
+│               └── robot.proto
 ├── config/
 │   └── robots/
 │       ├── er150_2700.yaml
@@ -224,7 +226,9 @@ robot_manager/                         # 项目根目录
 ├── api/                               # 对外接口契约
 │   ├── CMakeLists.txt                 # robot_proto 生成目标：proto 契约的编译产物
 │   └── proto/robot/v1/
-│       └── robot_control.proto        # robot.v1 gRPC 服务及请求/响应消息定义
+│       ├── common.proto               # 命令与状态共用的关节位置和笛卡尔位姿
+│       ├── lease.proto                # 控制租约及获取、续租、释放请求
+│       └── robot.proto                # robot.v1 gRPC 服务及命令、状态、告警和 I/O 消息
 ├── config/robots/                     # 可复制后修改的部署配置样例
 │   ├── er150_2700.yaml        # ER150-2700 的 YAML 样例和安全默认值
 │   ├── er7_900.yaml           # ER7-900 的 YAML 样例和安全默认值
@@ -301,7 +305,7 @@ robot_manager/                         # 项目根目录
 因此上层业务不会直接依赖 `EfortSdk.h`，Mock 驱动也可以替换真实驱动完成大部分测试。
 
 当前工作区中可能出现的 `CMakeCache.txt`、`CMakeFiles/`、`build/`、生成的
-`robot_control.pb.*`/`robot_control.grpc.pb.*` 和 `compile_commands.json` 是 CMake
+`common.pb.*`、`lease.pb.*`、`robot.pb.*`、`robot.grpc.pb.*` 和 `compile_commands.json` 是 CMake
 或代码生成器产物，不属于源码目录树，也不应提交到 Git；根目录 `.gitignore` 已忽略
 其中常见的构建产物。
 
@@ -483,47 +487,32 @@ RECEIVED -> VALIDATED -> QUEUED -> DISPATCHED -> RUNNING
 
 ## 9. 对外 API 设计
 
-API 使用包名 `robot.v1`。破坏兼容性的变化发布为 `v2`，同一主版本内只增加可选字段或新方法，不复用已经删除的 Protobuf 字段编号。
+协议使用包名 `robot.v1`。服务端、插件和工具随同一份协议更新。
 
 ### 9.1 服务划分
 
-```proto
-service RobotControlService {
-  rpc AcquireControlLease(AcquireControlLeaseRequest) returns (ControlLease);
-  rpc RenewControlLease(RenewControlLeaseRequest) returns (ControlLease);
-  rpc ReleaseControlLease(ReleaseControlLeaseRequest)
-      returns (google.protobuf.Empty);
+各 RPC 定义在 [robot.proto](../api/proto/robot/v1/robot.proto)。
 
-  rpc SubmitCommand(CommandRequest) returns (CommandAccepted);
-  rpc GetCommand(GetCommandRequest) returns (Command);
-  rpc GetState(GetStateRequest) returns (RobotState);
-  rpc StreamState(StreamStateRequest) returns (stream RobotState);
-  rpc ReadAlarms(GetStateRequest) returns (AlarmList);
-  rpc ReadDigitalInput(ReadDigitalIoRequest) returns (DigitalIoValue);
-  rpc ReadDigitalOutput(ReadDigitalIoRequest) returns (DigitalIoValue);
-}
-```
+| 能力 | RPC |
+| --- | --- |
+| 控制租约 | `AcquireControlLease`、`RenewControlLease`、`ReleaseControlLease`、`QueryLease` |
+| API 控制权和电源 | `AcquireApiControl`、`ReleaseApiControl`、`PowerOn`、`PowerOff`、`ClearFault` |
+| 运动和暂停 | `MoveJ`、`MoveL`、`MoveC`、`Hold`、`Resume`、`Stop`、`Jog`、`SetSpeed` |
+| 程序和输出 | `LoadProgram`、`StartProgram`、`StopProgram`、`WriteDO` |
+| 命令结果和状态 | `GetCommand`、`GetState`、`StreamState`、`ReadAlarms`、`ReadDigitalInput`、`ReadDigitalOutput` |
 
-所有写操作（上/下电、运动、点动、程序和数字输出）统一通过
-`SubmitCommand` 进入同一条幂等、限流和串行执行链路，避免多个 RPC 旁路命令守卫。
-点动首版使用重复提交的短周期 `Jog(start=true)` 作为心跳；后续可在保持相同看门狗
-语义的前提下增加双向流接口。每个周期心跳是一个新的逻辑命令，必须使用新的
-`idempotency_key`；相同键只表示同一次网络请求的重试，不刷新 300 ms 看门狗。
+每个动作 RPC 在执行器接受请求后返回 `CommandAccepted.command_id`，客户端据此调用 `GetCommand` 查询终态。`Command.result` 记录最终状态码、诊断和厂商错误码。每次周期性发送的 `Jog(start=true)` 都是新的逻辑动作，使用新的 `idempotency_key` 才会刷新点动看门狗。
+
 普通轨迹和控制器程序只允许在自动模式启动；点动只允许在控制器手动模式启动，
 并继续受伺服、租约、速度上限和 300 ms 心跳约束。
 
 ### 9.2 请求必备字段
 
-所有有副作用的请求应包含：
+动作请求使用 `CommandContext` 传递 `robot_id`、`client_id`、`lease_id`、`idempotency_key` 和 `timeout_ms`。`Stop` 可以在没有有效租约时提交。`QueryLease` 校验请求者的机器人和租约身份，返回剩余有效期和 UTC 到期时间。
 
-- `robot_id`：目标机械臂；
-- `lease_id`：控制租约，Stop 等特权命令除外；
-- `idempotency_key`：客户端生成的唯一键；
-- `deadline` 或 `max_queue_duration`：命令最迟何时开始；
-- `expected_state_version`：可选的乐观并发控制；
-- `trace_id`：可由网关生成，贯穿日志和事件。
+`MoveJ` 使用 `JointTarget` 和 `JointMotionProfile`。`MoveL` 和 `MoveC` 使用 `CartesianTarget` 和 `CartesianMotionProfile`。每个目标携带工具和工件坐标系。圆弧的 `via` 和 `end` 必须使用相同的工具和工件坐标系。具体限位、速度和工作空间仍由执行器校验。
 
-运动请求还应包含 `tool_frame`、`work_object_frame`、速度/加速度参数、转弯区、目标容差和最大执行时间。服务端使用的最终限值取“请求值、机器人配置上限、当前安全模式上限”中的最小值。
+设计预留的扩展包括排队截止时间、基于状态版本的乐观并发控制和追踪标识。轨迹参数还可扩展加速度和目标容差。请求参数始终受服务端和站点配置的限值约束。
 
 ### 9.3 状态快照
 
@@ -539,7 +528,7 @@ service RobotControlService {
 TCP 位姿、工具、工件坐标系、速度倍率和单调序号；状态超过
 `service.state_stale_after_ms` 后生命周期置为 `UNKNOWN`，并保留最后成功采集
 时间，对外提供 `state_age_ms/state_stale`。关节速度、显式多级 `quality` 和当前
-命令 ID 作为兼容性新增字段后续补充。
+命令 ID 是后续扩展项。
 
 当状态超过配置的新鲜度阈值（例如 500 ms）时必须标记 `STALE`，不能继续把最后一次值当作实时值。上层应以 `sequence` 处理断线重连和事件去重。
 
@@ -819,7 +808,9 @@ robot_manager/
 ├── api/
 │   ├── CMakeLists.txt              # robot_proto 生成目标
 │   └── proto/robot/v1/
-│       ├── robot_control.proto
+│       ├── common.proto
+│       ├── lease.proto
+│       ├── robot.proto
 │       └── robot_status.proto      # [建议] 独立的状态上报协议
 ├── apps/
 │   ├── robotctl/

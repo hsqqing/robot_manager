@@ -8,7 +8,7 @@
 #ifdef ROBOT_HAS_GRPC
 #include <grpcpp/grpcpp.h>
 
-#include "robot/v1/robot_control.grpc.pb.h"
+#include "robot/v1/robot.grpc.pb.h"
 #endif
 
 namespace {

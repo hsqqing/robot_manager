@@ -14,6 +14,8 @@ class RobotService {
   virtual StatusOr<ControlLease> AcquireControlLease(const std::string&) = 0;
   virtual StatusOr<ControlLease> RenewControlLease(const std::string&,
                                                    const std::string&) = 0;
+  virtual StatusOr<ControlLease> QueryControlLease(
+      const std::string& lease_id, const std::string& client_id) const = 0;
   virtual Status ReleaseControlLease(const std::string&,
                                      const std::string&) = 0;
   virtual StatusOr<std::uint64_t> Submit(CommandRequest) = 0;

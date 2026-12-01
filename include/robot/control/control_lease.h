@@ -15,6 +15,7 @@ struct ControlLease {
   std::string id;
   std::string client_id;
   std::chrono::steady_clock::time_point expires_at;
+  std::chrono::system_clock::time_point expires_at_utc;
 };
 
 class ControlLeaseManager {
@@ -24,11 +25,16 @@ class ControlLeaseManager {
   StatusOr<ControlLease> Acquire(const std::string& client_id);
   StatusOr<ControlLease> Renew(const std::string& lease_id,
                                const std::string& client_id);
+  StatusOr<ControlLease> Query(const std::string& lease_id,
+                               const std::string& client_id) const;
   Status Release(const std::string& lease_id, const std::string& client_id);
   bool IsValid(const std::string& lease_id, const std::string& client_id) const;
 
  private:
   bool IsActiveLocked(std::chrono::steady_clock::time_point now) const;
+  bool IsOwnerLocked(const std::string& lease_id, const std::string& client_id,
+                     std::chrono::steady_clock::time_point now) const;
+  void RefreshExpirationLocked(std::chrono::steady_clock::time_point now);
 
   const std::chrono::milliseconds lease_ttl_;
   mutable std::mutex mutex_;

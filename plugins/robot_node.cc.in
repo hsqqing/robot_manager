@@ -1,0 +1,13 @@
+#include "@node_header@"
+#include "graph/plugin/plugin_sdk.h"
+#include "manifest_node.h"
+namespace {
+class NodePlugin final : public hf_nodes::ManifestNode<@node@> {
+ public:
+  NodePlugin() : ManifestNode(R"HF_MANIFEST(@manifest@)HF_MANIFEST", @source@) {}
+};
+}
+extern "C" GRAPH_PLUGIN_EXPORT graph_status_code GRAPH_CALL graph_plugin_init_v1(
+    const graph_host_api_v1* host,graph_plugin_descriptor_v1* desc) {
+  return graph::sdk::FillPluginDescriptorSimple<NodePlugin>("@name@","@node_version@",host,desc,@source@,1);
+}
