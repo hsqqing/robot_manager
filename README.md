@@ -4,6 +4,8 @@
 implementation supports ER150-2700, ER7-900, and ER155-3200 through the same
 EFORT C++ SDK while keeping the upper-layer API independent of SDK types.
 
+ER7-900 上机时，按[真机节点测试指南](docs/testing_zh.md)构建并启动测试终端，逐项验证全部 14 个 Graph 节点。控制租约、状态订阅、上下电、点动和程序中止见[真机 gRPC 验收](docs/er7_rpc_testing_zh.md)。
+
 ## Framework and extensions
 
 `robot_core` contains the domain model, command executor, control leases and
@@ -141,6 +143,7 @@ configuration it is safe to run locally:
 
 ```sh
 ./build/linux-mock-debug/robotsh state config/robots/mock.yaml
+# The default Mock profile rejects MoveJ with exit code 2 (motion_enabled: false).
 ./build/linux-mock-debug/robotsh movej config/robots/mock.yaml \
   0 -10 20 0 30 0 10
 ```
@@ -189,6 +192,8 @@ successfully loaded by the current service process can start.
 上层应用集成、调用顺序、Python gRPC 示例、命令状态轮询、租约续期、I/O、
 程序控制、mTLS 和生产上线检查清单见
 [`docs/application_integration_zh.md`](docs/application_integration_zh.md)。
+
+ER7-900 首次上机的命令、示教点录入、MoveJ/MoveL、受控停止和下电验收见[真机测试方案](docs/application_integration_zh.md#16-er7-900-真机测试方案)。
 
 ## SDK packaging note
 

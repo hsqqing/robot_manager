@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "robot/control/state_machine.h"
 #include "robot/control/command_guard.h"
+#include "robot/control/state_machine.h"
 
 namespace robot {
 namespace {
@@ -26,6 +26,13 @@ namespace {
 bool IsMotionCommand(CommandType type) {
   return type == CommandType::kMoveJ || type == CommandType::kMoveL ||
          type == CommandType::kMoveC || type == CommandType::kStartProgram;
+}
+
+bool StartsOrResumesMotion(const CommandRequest& request) {
+  const auto* jog = std::get_if<JogCommand>(&request.payload);
+  return IsMotionCommand(request.type) ||
+         request.type == CommandType::kResume ||
+         (request.type == CommandType::kJog && jog != nullptr && jog->start);
 }
 
 bool CanRunDuringMotion(CommandType type) {
@@ -228,8 +235,7 @@ class CommandExecutor::Impl {
   }
 
   void Shutdown() {
-    // 关闭时先请求受控停止，再 join 工作线程，最后释放控制权并断开 SDK。
-    // 这样可以避免轮询线程仍在使用驱动时被提前销毁。
+    // 先停止接收命令。待工作线程和轮询线程退出后，才能释放控制权并断开 SDK。
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!running_ && !worker_thread_.joinable() && !poll_thread_.joinable()) {
@@ -240,12 +246,20 @@ class CommandExecutor::Impl {
     }
     condition_.notify_all();
 
-    // Request a stop before joining workers. Waiting for the polling thread
-    // first delays stop until its next SDK operation has returned.
+    // 持驱动锁等在途命令登记完毕，再决定是否需要受控停止。
+    // 只读连接退出时，示教器启动的运动可能仍在进行，应交由原控制方处理。
     Status stop_status;
     {
       std::lock_guard<std::mutex> driver_lock(driver_mutex_);
-      stop_status = driver_->Stop(StopMode::kControlled);
+      bool should_stop = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        should_stop = active_motion_id_ || jog_active_ || internal_stop_id_ ||
+                      (latest_state_.api_control &&
+                       (latest_state_.moving || latest_state_.paused ||
+                        latest_state_.program_running));
+      }
+      if (should_stop) stop_status = driver_->Stop(StopMode::kControlled);
     }
     if (worker_thread_.joinable()) {
       worker_thread_.join();
@@ -274,7 +288,7 @@ class CommandExecutor::Impl {
       active_motion_seen_ = false;
     }
     ClearActiveJogLocked();
-    stop_requested_ = false;
+    internal_stop_id_.reset();
   }
 
   StatusOr<ControlLease> AcquireControlLease(const std::string& client_id) {
@@ -304,7 +318,8 @@ class CommandExecutor::Impl {
                                            const std::string& client_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_ || shutting_down_) {
-      return Status(StatusCode::kUnavailable, "command executor is not running");
+      return Status(StatusCode::kUnavailable,
+                    "command executor is not running");
     }
     return lease_manager_.Query(lease_id, client_id);
   }
@@ -327,8 +342,7 @@ class CommandExecutor::Impl {
   }
 
   StatusOr<std::uint64_t> Submit(CommandRequest request) {
-    // Submit 只创建命令记录并放入有界队列。幂等键保证网络重试不会重复
-    // 执行同一逻辑命令；Stop 使用队头插入，确保停止请求优先处理。
+    // 同一客户端用相同幂等键重试时复用原命令记录。Stop 插到队首优先处理。
     if (request.client_id.empty()) {
       return Status(StatusCode::kInvalidArgument, "client_id is required");
     }
@@ -377,6 +391,7 @@ class CommandExecutor::Impl {
       return Status(StatusCode::kUnavailable,
                     "command executor is not running");
     }
+    // 校验期间释放过锁，并发重试可能已经入队，因此写入前再查一次幂等键。
     const std::string idempotency_key = IdempotencyMapKey(request);
     const auto existing = idempotency_.find(idempotency_key);
     if (existing != idempotency_.end()) {
@@ -399,17 +414,15 @@ class CommandExecutor::Impl {
                       "another motion command is active or queued");
       }
     }
-    if (request.type == CommandType::kStartProgram &&
-        loaded_approved_program_.empty()) {
-      return Status(StatusCode::kFailedPrecondition,
-                    "no approved program was loaded by this service");
+    const Status ownership = ValidateMotionOwnershipLocked(request);
+    if (!ownership.ok()) {
+      return ownership;
     }
     if (queue_.size() >= options_.maximum_queue_size) {
       if (request.type != CommandType::kStop) {
         return Status(StatusCode::kResourceExhausted, "command queue is full");
       }
-      // Keep the queue bounded while ensuring a safety stop can displace the
-      // newest ordinary command when producers have saturated the queue.
+      // 队列已满时，从队尾取消一条普通命令，给 Stop 腾出位置。
       bool made_room = false;
       auto queued = queue_.end();
       while (queued != queue_.begin()) {
@@ -418,9 +431,9 @@ class CommandExecutor::Impl {
         if (displaced != commands_.end() &&
             displaced->second.request.type != CommandType::kStop) {
           displaced->second.state = CommandState::kCancelled;
-          displaced->second.result = Status(
-              StatusCode::kResourceExhausted,
-              "command was displaced by a safety stop");
+          displaced->second.result =
+              Status(StatusCode::kResourceExhausted,
+                     "command was displaced by a safety stop");
           displaced->second.updated_at = std::chrono::steady_clock::now();
           queue_.erase(queued);
           made_room = true;
@@ -509,11 +522,43 @@ class CommandExecutor::Impl {
  private:
   using QueueIterator = std::deque<std::uint64_t>::iterator;
 
+  Status ValidateMotionOwnershipLocked(const CommandRequest& request) const {
+    if (internal_stop_id_ && StartsOrResumesMotion(request)) {
+      return Status(StatusCode::kFailedPrecondition,
+                    "a safety stop is pending");
+    }
+    if (request.type == CommandType::kStartProgram &&
+        loaded_approved_program_.empty()) {
+      return Status(StatusCode::kFailedPrecondition,
+                    "no approved program was loaded by this service");
+    }
+    if (request.type == CommandType::kReleaseControl && jog_active_) {
+      return Status(StatusCode::kFailedPrecondition,
+                    "stop the active jog before releasing API control");
+    }
+    if (request.type == CommandType::kResume) {
+      // 暂停状态可能来自示教器。恢复前核对活动命令及其原租约。
+      const auto active = active_motion_id_ ? commands_.find(*active_motion_id_)
+                                            : commands_.end();
+      if (active == commands_.end() || IsTerminal(active->second.state) ||
+          active->second.request.lease_id != request.lease_id) {
+        return Status(StatusCode::kFailedPrecondition,
+                      "no active motion belongs to this control lease");
+      }
+    }
+    return Status::Ok();
+  }
+
   QueueIterator FindExecutableCommandLocked() {
+    const auto now = std::chrono::steady_clock::now();
     return std::find_if(
-        queue_.begin(), queue_.end(), [this](std::uint64_t command_id) {
+        queue_.begin(), queue_.end(), [this, now](std::uint64_t command_id) {
+          if (internal_stop_id_ == command_id) {
+            return now >= next_stop_attempt_;
+          }
           const auto record = commands_.find(command_id);
-          if (record == commands_.end()) {
+          if (record == commands_.end() || now - record->second.created_at >=
+                                               record->second.request.timeout) {
             return true;
           }
           if (!active_motion_id_.has_value()) {
@@ -531,25 +576,15 @@ class CommandExecutor::Impl {
         });
   }
 
-  bool HasExpiredQueuedCommandLocked() const {
-    const auto now = std::chrono::steady_clock::now();
-    return std::any_of(queue_.begin(), queue_.end(), [this, now](auto id) {
-      const auto command = commands_.find(id);
-      return command == commands_.end() ||
-             now - command->second.created_at >= command->second.request.timeout;
-    });
-  }
-
   void WorkerLoop() {
-    // 唯一的 SDK 写入线程：从队列取命令，二次执行安全校验，再调用驱动。
-    // 二次校验用于覆盖“入队后状态/租约发生变化”的竞态窗口。
+    // 控制命令在此串行下发。排队期间模式、租约或状态新鲜度都可能变化，
+    // 因此实际调用驱动前要再次校验。
     while (true) {
       CommandRecord record;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         condition_.wait(lock, [this] {
           return shutting_down_ ||
-                 HasExpiredQueuedCommandLocked() ||
                  FindExecutableCommandLocked() != queue_.end();
         });
         if (shutting_down_) {
@@ -566,12 +601,12 @@ class CommandExecutor::Impl {
           continue;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now - command->second.created_at >=
-            command->second.request.timeout) {
+        if (internal_stop_id_ != command_id &&
+            now - command->second.created_at >=
+                command->second.request.timeout) {
           command->second.state = CommandState::kTimedOut;
-          command->second.result = Status(
-              StatusCode::kDeadlineExceeded,
-              "command timed out before execution");
+          command->second.result = Status(StatusCode::kDeadlineExceeded,
+                                          "command timed out before execution");
           command->second.updated_at = now;
           continue;
         }
@@ -580,22 +615,36 @@ class CommandExecutor::Impl {
         record = command->second;
       }
 
+      // 持驱动锁直到活动命令登记完毕，避免轮询把下发前的快照用于新命令，
+      // 也避免关机线程漏停一条已经下发、尚未登记的运动。
+      std::lock_guard<std::mutex> driver_lock(driver_mutex_);
       RobotSnapshot snapshot;
       bool jog_active = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot = latest_state_;
+        if (std::chrono::steady_clock::now() - snapshot.observed_at >=
+            options_.state_stale_after) {
+          snapshot.lifecycle = RobotLifecycleState::kUnknown;
+        }
         jog_active = jog_active_;
       }
       const bool lease_valid = lease_manager_.IsValid(record.request.lease_id,
                                                       record.request.client_id);
       Status result =
           guard_.Validate(record.request, snapshot, lease_valid, jog_active);
-      if (result.ok() && record.request.type == CommandType::kStartProgram) {
+      if (result.ok()) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (loaded_approved_program_.empty()) {
-          result = Status(StatusCode::kFailedPrecondition,
-                          "no approved program was loaded by this service");
+        if (shutting_down_) {
+          result = Status(StatusCode::kUnavailable,
+                          "command executor is shutting down");
+        } else if (record.id != internal_stop_id_ &&
+                   std::chrono::steady_clock::now() - record.created_at >=
+                       record.request.timeout) {
+          result = Status(StatusCode::kDeadlineExceeded,
+                          "command timed out before dispatch");
+        } else {
+          result = ValidateMotionOwnershipLocked(record.request);
         }
       }
       if (result.ok()) {
@@ -620,7 +669,21 @@ class CommandExecutor::Impl {
         command->second.result = result;
         command->second.updated_at = std::chrono::steady_clock::now();
         if (!result.ok()) {
-          command->second.state = CommandState::kFailed;
+          if (internal_stop_id_ == record.id) {
+            // 断连或 SDK 拒绝时保留同一条内部 Stop 记录，按轮询周期重试，
+            // 避免重试耗尽命令队列和历史记录。
+            command->second.state = CommandState::kQueued;
+            next_stop_attempt_ =
+                command->second.updated_at + options_.state_poll_interval;
+            queue_.push_front(record.id);
+            continue;
+          }
+          command->second.state = result.code() == StatusCode::kDeadlineExceeded
+                                      ? CommandState::kTimedOut
+                                      : CommandState::kFailed;
+          if (record.request.type == CommandType::kLoadProgram) {
+            loaded_approved_program_.clear();
+          }
         } else if (IsMotionCommand(record.request.type)) {
           const bool superseded =
               active_motion_id_.has_value() && *active_motion_id_ != record.id;
@@ -635,7 +698,7 @@ class CommandExecutor::Impl {
           active_motion_id_ = record.id;
           active_motion_started_at_ = std::chrono::steady_clock::now();
           active_motion_seen_ = false;
-          stop_requested_ = false;
+          previous_program_completion_ = snapshot.program_completion;
           if (!lease_manager_.IsValid(record.request.lease_id,
                                       record.request.client_id)) {
             RequestInternalStopLocked(
@@ -667,13 +730,38 @@ class CommandExecutor::Impl {
           }
           if (record.request.type == CommandType::kStop ||
               record.request.type == CommandType::kPowerOff) {
+            // 已生效的 Stop 或下电会取消队列里更早的运动、恢复和点动心跳，
+            // 否则这些请求出队后可能重新启动机械臂。
+            for (auto it = queue_.begin(); it != queue_.end();) {
+              auto& queued = commands_.at(*it);
+              if (queued.id < record.id &&
+                  StartsOrResumesMotion(queued.request)) {
+                queued.state = CommandState::kCancelled;
+                queued.result = Status(StatusCode::kFailedPrecondition,
+                                       "motion superseded by stop");
+                queued.updated_at = command->second.updated_at;
+                it = queue_.erase(it);
+              } else {
+                ++it;
+              }
+            }
             CompleteActiveMotionLocked(CommandState::kStopped);
             ClearActiveJogLocked();
-            stop_requested_ = false;
+            if (internal_stop_id_ && internal_stop_id_ != record.id) {
+              auto& pending = commands_.at(*internal_stop_id_);
+              pending.state = CommandState::kCancelled;
+              pending.result =
+                  Status(StatusCode::kFailedPrecondition,
+                         "superseded by a successful stop or power off");
+              pending.updated_at = command->second.updated_at;
+              queue_.erase(
+                  std::remove(queue_.begin(), queue_.end(), pending.id),
+                  queue_.end());
+            }
+            internal_stop_id_.reset();
           }
           if (record.request.type == CommandType::kStopProgram) {
             CompleteActiveProgramLocked();
-            stop_requested_ = false;
           }
         }
       }
@@ -682,9 +770,7 @@ class CommandExecutor::Impl {
   }
 
   Status Execute(const CommandRequest& request) {
-    // driver_mutex_ 将所有 SDK 调用串行化；上层永远只看到领域 Status，
-    // 厂商错误码已在具体 IRobotDriver 适配器中转换。
-    std::lock_guard<std::mutex> driver_lock(driver_mutex_);
+    // 调用方已持有 driver_mutex_。各驱动将厂商返回码转换为领域 Status。
     switch (request.type) {
       case CommandType::kAcquireControl:
         return driver_->AcquireControl();
@@ -790,22 +876,16 @@ class CommandExecutor::Impl {
         }
       }
 
-      StatusOr<RobotSnapshot> state(
-          Status(StatusCode::kUnavailable, "state polling failed"));
       {
         std::lock_guard<std::mutex> driver_lock(driver_mutex_);
-        state = driver_->ReadState();
-      }
-
-      {
+        const auto state = driver_->ReadState();
         std::lock_guard<std::mutex> lock(mutex_);
         bool update_active_motion = false;
         const auto state_poll_now = std::chrono::steady_clock::now();
         if (state.ok()) {
           const std::uint64_t next_sequence = latest_state_.sequence + 1;
           latest_state_ = state.value();
-          // Freshness is measured at the service boundary. Adapters need not
-          // share clocks or remember to stamp every successful read.
+          // 以服务成功取得快照的单调时钟时间计算新鲜度，统一各驱动的时间基准。
           latest_state_.observed_at = state_poll_now;
           latest_state_.sequence = next_sequence;
           latest_state_.lifecycle = DeriveLifecycleState(latest_state_);
@@ -846,8 +926,8 @@ class CommandExecutor::Impl {
   }
 
   void UpdateActiveMotionLocked() {
-    // 根据轮询到的 moving/program_running 判断运动命令何时真正完成；
-    // 若状态进入故障、断开或超时，则排入内部 Stop，确保动作收敛。
+    // 收到驱动应答后，仍要用后续快照判定完成。命令超时、控制权丢失或
+    // 控制器状态异常时排入内部 Stop。
     if (!active_motion_id_.has_value()) {
       return;
     }
@@ -873,7 +953,9 @@ class CommandExecutor::Impl {
     if (latest_state_.lifecycle == RobotLifecycleState::kUnknown ||
         latest_state_.lifecycle == RobotLifecycleState::kDisconnected ||
         latest_state_.lifecycle == RobotLifecycleState::kFault ||
-        latest_state_.lifecycle == RobotLifecycleState::kEmergencyStop) {
+        latest_state_.lifecycle == RobotLifecycleState::kEmergencyStop ||
+        !latest_state_.servo_on || !latest_state_.api_control ||
+        latest_state_.controller_mode != ControllerMode::kAutomatic) {
       if (!IsTerminal(command->second.state)) {
         const bool unavailable =
             latest_state_.lifecycle == RobotLifecycleState::kUnknown ||
@@ -890,15 +972,27 @@ class CommandExecutor::Impl {
       active_motion_seen_ = false;
       return;
     }
-    if (latest_state_.paused) {
-      return;
-    }
     if (command->second.request.type == CommandType::kStartProgram) {
-      if (latest_state_.program_running) {
+      if (latest_state_.program_running || latest_state_.paused) {
         active_motion_seen_ = true;
         return;
       }
-      if (active_motion_seen_ || startup_elapsed >= options_.motion_start_grace) {
+      const auto completion = latest_state_.program_completion;
+      if (completion != ProgramCompletion::kUnreported) {
+        // 控制器可能暂存上一次程序的终态。只有采到本次运行、暂停，
+        // 或观察到相对启动前的状态变化，才能将终态归给本次程序。
+        if (completion != previous_program_completion_) {
+          active_motion_seen_ = true;
+        }
+        if (completion != ProgramCompletion::kPending && active_motion_seen_) {
+          CompleteActiveMotionLocked(completion == ProgramCompletion::kEnded
+                                         ? CommandState::kSucceeded
+                                         : CommandState::kStopped);
+        }
+        return;
+      }
+      if (active_motion_seen_ ||
+          startup_elapsed >= options_.motion_start_grace) {
         if (!IsTerminal(command->second.state)) {
           command->second.state = CommandState::kSucceeded;
           command->second.result = Status::Ok();
@@ -906,7 +1000,16 @@ class CommandExecutor::Impl {
         }
         active_motion_id_.reset();
         active_motion_seen_ = false;
-        stop_requested_ = false;
+      }
+      return;
+    }
+    if (latest_state_.paused) {
+      return;
+    }
+    if (latest_state_.point_motion != PointMotionProgress::kUnreported) {
+      // EFORT 单点指令已接受但可能尚未起动，机械臂静止时仍须等待点位完成反馈。
+      if (latest_state_.point_motion == PointMotionProgress::kComplete) {
+        CompleteActiveMotionLocked(CommandState::kSucceeded);
       }
       return;
     }
@@ -914,6 +1017,7 @@ class CommandExecutor::Impl {
       active_motion_seen_ = true;
       return;
     }
+    // 没有单点进度反馈的驱动沿用通用判定，按已观察到的运动和启动宽限期处理静止状态。
     if (active_motion_seen_ || startup_elapsed >= options_.motion_start_grace) {
       if (!IsTerminal(command->second.state)) {
         command->second.state = CommandState::kSucceeded;
@@ -922,12 +1026,11 @@ class CommandExecutor::Impl {
       }
       active_motion_id_.reset();
       active_motion_seen_ = false;
-      stop_requested_ = false;
     }
   }
 
   void RequestInternalStopLocked(const std::string& reason) {
-    if (stop_requested_) {
+    if (internal_stop_id_) {
       return;
     }
     CommandRecord stop;
@@ -943,7 +1046,8 @@ class CommandExecutor::Impl {
     const std::uint64_t stop_id = stop.id;
     commands_.emplace(stop_id, std::move(stop));
     queue_.push_front(stop_id);
-    stop_requested_ = true;
+    internal_stop_id_ = stop_id;
+    next_stop_attempt_ = {};
   }
 
   void CompleteActiveMotionLocked(CommandState state) {
@@ -1058,7 +1162,8 @@ class CommandExecutor::Impl {
   bool running_ = false;
   bool started_once_ = false;
   bool shutting_down_ = false;
-  bool stop_requested_ = false;
+  std::optional<std::uint64_t> internal_stop_id_;
+  std::chrono::steady_clock::time_point next_stop_attempt_;
   bool jog_active_ = false;
   std::string active_jog_client_id_;
   std::string active_jog_lease_id_;
@@ -1073,6 +1178,8 @@ class CommandExecutor::Impl {
   std::optional<std::uint64_t> active_motion_id_;
   std::chrono::steady_clock::time_point active_motion_started_at_;
   bool active_motion_seen_ = false;
+  ProgramCompletion previous_program_completion_ =
+      ProgramCompletion::kUnreported;
   std::string loaded_approved_program_;
 };
 

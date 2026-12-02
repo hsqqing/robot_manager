@@ -3,6 +3,7 @@ syntax = "proto3";
 package robot.v1;
 
 message JointPosition {
+  // ER7-900 按 J1～J6 顺序传递绝对关节角，单位为度。
   repeated double degrees = 1;
 }
 
@@ -26,6 +27,7 @@ message JointTarget {
 }
 
 message CartesianTarget {
+  // 目标位姿以指定工件系表示，工具名决定 TCP。EFORT 非阻塞 MoveL 的四个构型及圈数字段须为零。
   CartesianPose pose = 1;
   string tool_name = 2;
   string work_object_name = 3;

@@ -12,10 +12,33 @@ namespace {
 
 bool IsFinite(double value) { return std::isfinite(value); }
 
-bool IsFinitePose(const CartesianPose& pose) {
+// EFORT SDK V2.8 §3.4.3–4 定义构型 0～8 和 J1/J4/J6 的多圈范围。
+bool IsValidTurn(int turn) { return turn >= -8 && turn <= 7; }
+
+bool IsValidPose(const CartesianPose& pose) {
   return IsFinite(pose.x_mm) && IsFinite(pose.y_mm) && IsFinite(pose.z_mm) &&
          IsFinite(pose.a_deg) && IsFinite(pose.b_deg) && IsFinite(pose.c_deg) &&
-         pose.configuration >= 0;
+         pose.configuration >= 0 && pose.configuration <= 8 &&
+         IsValidTurn(pose.joint_1_turn) && IsValidTurn(pose.joint_4_turn) &&
+         IsValidTurn(pose.joint_6_turn);
+}
+
+bool HasMotionLimits(const SafetyPolicy& policy, const RobotSnapshot& snapshot) {
+  // 以控制器实报的轴数核对现场限位，防止部分轴漏配仍放行运动。
+  return policy.motion_enabled && policy.joint_limits_verified &&
+         snapshot.axis_count > 0 &&
+         policy.joint_limits.size() == snapshot.axis_count;
+}
+
+bool IsAllowedGlobalSpeed(unsigned int ratio, const SafetyPolicy& policy,
+                          ControllerMode mode) {
+  int maximum = policy.maximum_joint_speed_percent;
+  if (mode == ControllerMode::kManual) {
+    // T1 同时受站点上限和控制器手动低速上限约束，取其中较小值。
+    maximum = std::min(maximum, policy.maximum_manual_speed_percent);
+  }
+  return maximum > 0 && ratio > 0 &&
+         ratio <= static_cast<unsigned int>(maximum);
 }
 
 bool IsInsideWorkspace(const CartesianPose& pose,
@@ -88,8 +111,8 @@ CommandGuard::CommandGuard(SafetyPolicy policy) : policy_(std::move(policy)) {}
 Status CommandGuard::Validate(const CommandRequest& request,
                               const RobotSnapshot& snapshot, bool lease_valid,
                               bool jog_active) const {
-  // 此处是所有控制命令的统一软件安全门禁。Stop 保持最小前置条件，
-  // 其余命令按类型检查租约、控制器状态、参数和站点配置。
+  // 已连接时即使原租约过期也应能请求 Stop，看门狗同样依赖此路径。
+  // 启动或恢复运动还须检查控制权、模式和现场限位。
   const Status payload_status = ValidatePayloadType(request);
   if (!payload_status.ok()) {
     return payload_status;
@@ -188,11 +211,8 @@ Status CommandGuard::Validate(const CommandRequest& request,
       }
       return RequireLease(lease_valid);
     case CommandType::kResume:
-      if (!snapshot.paused) {
-        return Status(StatusCode::kFailedPrecondition,
-                      "robot motion is not paused");
-      }
-      return RequireLease(lease_valid);
+      return ValidateCommonMotion(snapshot, lease_valid,
+                                  RobotLifecycleState::kPaused);
     case CommandType::kJog: {
       const auto* jog = std::get_if<JogCommand>(&request.payload);
       const std::size_t configured_axes = policy_.joint_limits.size();
@@ -216,19 +236,18 @@ Status CommandGuard::Validate(const CommandRequest& request,
       if (!jog->start) {
         return Status::Ok();
       }
+      // 正在点动时客户端用 start 刷新心跳，故允许本服务已有点动继续。
       if (snapshot.moving && !jog_active) {
         return Status(StatusCode::kFailedPrecondition,
                       "cannot start jog during another motion");
       }
-      if (!policy_.motion_enabled || !policy_.joint_limits_verified ||
-          !snapshot.servo_on || snapshot.paused) {
+      if (!HasMotionLimits(policy_, snapshot) || !snapshot.servo_on ||
+          snapshot.paused) {
         return Status(StatusCode::kFailedPrecondition,
                       "jog motion is disabled or robot is not ready");
       }
-      if (snapshot.speed_ratio == 0 ||
-          policy_.maximum_joint_speed_percent < 1 ||
-          snapshot.speed_ratio >
-              static_cast<unsigned int>(policy_.maximum_joint_speed_percent)) {
+      if (!IsAllowedGlobalSpeed(snapshot.speed_ratio, policy_,
+                                snapshot.controller_mode)) {
         return Status(StatusCode::kFailedPrecondition,
                       "global speed ratio is unsafe for jog");
       }
@@ -243,12 +262,10 @@ Status CommandGuard::Validate(const CommandRequest& request,
 
   if (request.type == CommandType::kSetGlobalSpeed) {
     const auto* payload = std::get_if<SpeedPayload>(&request.payload);
-    if (payload == nullptr || payload->ratio == 0 ||
-        policy_.maximum_joint_speed_percent < 1 ||
-        payload->ratio >
-            static_cast<unsigned int>(policy_.maximum_joint_speed_percent)) {
+    if (payload == nullptr || !IsAllowedGlobalSpeed(payload->ratio, policy_,
+                                                    snapshot.controller_mode)) {
       return Status(StatusCode::kInvalidArgument,
-                    "global speed ratio exceeds the site policy");
+                    "global speed ratio is outside the site or mode limits");
     }
   }
   if (request.type == CommandType::kWriteDigitalOutput) {
@@ -284,25 +301,27 @@ Status CommandGuard::Validate(const CommandRequest& request,
   return Status::Ok();
 }
 
-Status CommandGuard::ValidateCommonMotion(const RobotSnapshot& snapshot,
-                                          bool lease_valid) const {
-  // MoveJ/MoveL/MoveC/启动程序共享的最严格前置条件：自动模式、伺服上电、
-  // API 控制权、无故障且没有既有运动。
+Status CommandGuard::ValidateCommonMotion(
+    const RobotSnapshot& snapshot, bool lease_valid,
+    RobotLifecycleState required_state) const {
   const Status lease_status = RequireLease(lease_valid);
   if (!lease_status.ok()) {
     return lease_status;
   }
-  if (!policy_.motion_enabled || !policy_.joint_limits_verified) {
+  if (!HasMotionLimits(policy_, snapshot)) {
     return Status(StatusCode::kFailedPrecondition,
-                  "motion or verified site joint limits are disabled");
+                  "motion requires verified limits for every controller axis");
   }
-  if (snapshot.lifecycle != RobotLifecycleState::kReady ||
+  const bool motion_state_ok = required_state == RobotLifecycleState::kPaused
+                                   ? snapshot.paused
+                                   : !snapshot.paused && !snapshot.moving &&
+                                         !snapshot.program_running;
+  if (snapshot.lifecycle != required_state || !motion_state_ok ||
       snapshot.controller_mode != ControllerMode::kAutomatic ||
       !snapshot.connected || !snapshot.api_control || !snapshot.servo_on ||
-      snapshot.emergency_stop || snapshot.alarm_active || snapshot.moving ||
-      snapshot.paused || snapshot.program_running) {
+      snapshot.emergency_stop || snapshot.alarm_active) {
     return Status(StatusCode::kFailedPrecondition,
-                  "robot is not ready for a new motion command");
+                  "robot state does not allow this motion command");
   }
   return Status::Ok();
 }
@@ -344,7 +363,7 @@ Status CommandGuard::ValidateMoveL(const MoveLPayload& payload) const {
   if (payload.target.tool_name.empty() ||
       payload.target.work_object_name.empty() ||
       payload.target.work_object_name != policy_.cartesian_workspace_frame ||
-      !IsFinitePose(payload.target.pose) ||
+      !IsValidPose(payload.target.pose) ||
       !IsInsideWorkspace(payload.target.pose, policy_.cartesian_workspace) ||
       payload.profile.speed_mm_per_second < 1 ||
       payload.profile.speed_mm_per_second >
@@ -357,6 +376,7 @@ Status CommandGuard::ValidateMoveL(const MoveLPayload& payload) const {
 }
 
 Status CommandGuard::ValidateMoveC(const MoveCPayload& payload) const {
+  // 在同一工件坐标系下检查经由点和终点。两点之间圆弧的越界和干涉须另行验证。
   if (!policy_.cartesian_workspace_verified) {
     return Status(StatusCode::kFailedPrecondition,
                   "site Cartesian workspace has not been verified");
@@ -364,8 +384,8 @@ Status CommandGuard::ValidateMoveC(const MoveCPayload& payload) const {
   if (payload.target.tool_name.empty() ||
       payload.target.work_object_name.empty() ||
       payload.target.work_object_name != policy_.cartesian_workspace_frame ||
-      !IsFinitePose(payload.target.via) ||
-      !IsFinitePose(payload.target.target) ||
+      !IsValidPose(payload.target.via) ||
+      !IsValidPose(payload.target.target) ||
       !IsInsideWorkspace(payload.target.via, policy_.cartesian_workspace) ||
       !IsInsideWorkspace(payload.target.target, policy_.cartesian_workspace) ||
       payload.profile.speed_mm_per_second < 1 ||

@@ -18,6 +18,7 @@ build/
 *.dll
 *.a
 *.lib
+*.pyc
 
 # Executables
 *.exe

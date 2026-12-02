@@ -80,6 +80,9 @@ robot_enable_warnings(robot_core)
 if(ROBOT_BUILD_APPS OR ROBOT_BUILD_TESTS)
   add_library(robot_config src/config/config_loader.cc)
   target_link_libraries(robot_config PUBLIC robot_core)
+  # 配置加载与驱动共用机型标识和硬件上限，Mock 构建也能离线校验 ER 配置。
+  target_include_directories(robot_config PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/adapters/efort")
   target_include_directories(robot_config SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/rapidyaml/include")
   robot_enable_warnings(robot_config)

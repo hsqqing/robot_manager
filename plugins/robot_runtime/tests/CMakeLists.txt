@@ -1,5 +1,12 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+add_executable(robot-node-test robot_node_test.cc)
+find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp REQUIRED)
+target_include_directories(robot-node-test PRIVATE "${NLOHMANN_JSON_INCLUDE_DIR}")
+target_link_libraries(robot-node-test PRIVATE Graph::Core)
+add_dependencies(robot-node-test robot_plugins)
+set_target_properties(robot-node-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
 add_executable(robot_plugins_test robot_plugins_test.cc)
 target_link_libraries(robot_plugins_test PRIVATE Graph::Core)
 add_dependencies(robot_plugins_test robot_plugins)

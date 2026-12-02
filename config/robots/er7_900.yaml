@@ -1,6 +1,5 @@
-# Copy to /etc/robot-manager/robot.yaml and replace all site-specific values.
-# Motion and controller program execution stay disabled until a qualified site
-# integrator has verified the limits and approved the controller programs.
+# 复制为站点配置，核对控制柜实际地址、现场软限位和工装后再启用运动。
+# 运行控制器程序有独立的开关和白名单，单点移动测试可以一直关闭它。
 
 schema_version: 1
 
@@ -14,7 +13,8 @@ service:
 robot:
   id: er7-900-01
   driver: efort
-  address: 192.168.1.13
+  # EC2-C 外部通信口 ETH3B（LAN）出厂地址。现场改过 IP 时填写控制柜的实际值。
+  address: 192.168.1.12
   model: ER7-900
   axis_count: 6
   verify_sdk_version: true
@@ -29,28 +29,37 @@ limits:
   program_execution_enabled: false
   maximum_joint_speed_percent: 20
   maximum_linear_speed_mm_per_second: 500
-  # Add exactly six site-verified min:max degree ranges before enabling motion.
+  # joint_limits_deg 按 J1～J6 顺序填写六组现场确认的 min:max，单位为度。
+  # 机械手册表 2-2 给出的最大行程如下，工位软限位可以更窄。
+  # J1 -170:170, J2 -135:100, J3 -75:200, J4 -190:190, J5 -120:120, J6 -360:360.
+  # 填入现场数值后取消下面七行的注释：
   # joint_limits_deg:
-  #   - -170:170
-  # Writable EFORT DOut indexes for upper-layer applications.
+  #   - "<J1最小值>:<J1最大值>"
+  #   - "<J2最小值>:<J2最大值>"
+  #   - "<J3最小值>:<J3最大值>"
+  #   - "<J4最小值>:<J4最大值>"
+  #   - "<J5最小值>:<J5最大值>"
+  #   - "<J6最小值>:<J6最大值>"
+  # 标准 EC2-C 有 16 路用户 DI、16 路用户 DO，可扩展。仅放行已核对接线和映射的输出。
   # writable_digital_outputs:
   #   - 0
-  # Programs must be listed here before program_execution_enabled may be true.
+  # 开启程序执行前需在此列出经批准的控制器程序文件名。
   # approved_programs:
-  #   - approved-program
-  # MoveL/MoveC require all four fields below. Ranges use min:max in mm.
+  #   - approved-program.xpl
+  # MoveL/MoveC 使用下列工件坐标系下实测的工作空间边界，单位为 mm。
+  # 911 mm 是机械臂的最大工作半径，无法据此确定工装周围的可用空间。
   # cartesian_workspace:
   #   frame: wobj0
-  #   x_mm: -1500:1500
-  #   y_mm: -1500:1500
-  #   z_mm: 0:2000
+  #   x_mm: <xmin>:<xmax>
+  #   y_mm: <ymin>:<ymax>
+  #   z_mm: <zmin>:<zmax>
 
 transport:
   grpc:
     listen: 127.0.0.1:50051
-    # Development only: plaintext is allowed solely on loopback.
+    # 本机联调可在回环地址使用明文连接。
     allow_insecure_loopback: true
-    # For production set allow_insecure_loopback to false and configure mTLS.
+    # 部署到生产网络时关闭明文连接并配置双向 TLS。
     # client_ca_file: /etc/robot-manager/pki/clients-ca.pem
     # server_certificate_chain_file: /etc/robot-manager/pki/server.pem
     # server_private_key_file: /etc/robot-manager/pki/server-key.pem

@@ -1,8 +1,13 @@
+#include <unistd.h>
+
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -80,6 +85,7 @@ robot::SafetyPolicy TestSafetyPolicy() {
   policy.joint_limits_verified = true;
   policy.cartesian_workspace_verified = true;
   policy.maximum_joint_speed_percent = 50;
+  policy.maximum_manual_speed_percent = 20;
   policy.maximum_linear_speed_mm_per_second = 1000;
   policy.joint_limits.resize(6);
   for (robot::JointLimit& limit : policy.joint_limits) {
@@ -104,12 +110,59 @@ void TestYamlConfiguration() {
          "YAML robot ID should be loaded");
   Expect(config.value().connection.expected_model == "ER7-900",
          "YAML robot model should be loaded");
+  Expect(config.value().connection.address == "192.168.1.12" &&
+             config.value().connection.expected_axis_count == 6,
+         "ER7-900 profile should select the EC2-C factory LAN address");
   Expect(!config.value().safety_policy.motion_enabled,
          "YAML example should keep motion disabled");
+  Expect(config.value().safety_policy.maximum_manual_speed_percent == 20,
+         "EFORT low-speed mode override should be capped at 20 percent");
   const auto mock =
       robot::LoadServiceConfig("config/robots/mock.yaml");
   Expect(mock.ok() && mock.value().driver_name == "mock",
          "mock YAML example should load its driver selection");
+}
+
+void TestEfortProfileLimits() {
+  std::ifstream input("config/robots/er7_900.yaml");
+  const std::string profile((std::istreambuf_iterator<char>(input)), {});
+  const std::string heading = "\nlimits:\n";
+  const auto section = profile.find(heading);
+  Expect(section != std::string::npos, "ER7-900 profile needs a limits section");
+  if (section == std::string::npos) return;
+  char path[] = "/tmp/robot-er7-config-XXXXXX";
+  const int fd = mkstemp(path);
+  Expect(fd >= 0, "temporary profile should be writable");
+  if (fd < 0) return;
+  close(fd);
+  const auto load = [&](const std::string& settings) {
+    std::string yaml = profile;
+    yaml.insert(section + heading.size(), settings);
+    std::ofstream output(path);
+    output << yaml;
+    output.close();
+    return robot::LoadServiceConfig(path).ok();
+  };
+  const std::string joint_limits = "  joint_limits_deg:\n";
+  const std::string first_three =
+      "    - -170:170\n    - -135:100\n    - -75:200\n";
+  const std::string last_three =
+      "    - -190:190\n    - -120:120\n    - -360:360\n";
+  Expect(load(joint_limits + first_three + last_three),
+         "limits exactly at the published six-axis travel should load");
+  Expect(load(joint_limits + "    - -10:10\n    - -20:5\n    - 0:100\n" +
+              last_three),
+         "the site may narrow the published joint travel");
+  Expect(!load(joint_limits + "    - -170:170\n    - -100:135\n    - -75:200\n" +
+               last_three),
+         "swapping J2 travel directions must fail configuration");
+  Expect(!load(joint_limits + "    - -170:170\n    - -135:100\n    - -200:75\n" +
+               last_three),
+         "swapping J3 travel directions must fail configuration");
+  Expect(load("  writable_digital_outputs: [0, 175]\n") &&
+             !load("  writable_digital_outputs: [176]\n"),
+         "EFORT digital output indexes should be in [0, 175]");
+  std::remove(path);
 }
 
 void TestStateMachine() {
@@ -196,6 +249,34 @@ void TestCommandGuard() {
   std::get<robot::MoveLPayload>(request.payload).target.pose.x_mm = 20000.0;
   Expect(!guard.Validate(request, snapshot, true, false).ok(),
          "MoveL outside the verified workspace should be rejected");
+  linear.target.pose.configuration = 8;
+  linear.target.pose.joint_4_turn = -8;
+  linear.target.pose.joint_6_turn = 7;
+  request.payload = linear;
+  Expect(guard.Validate(request, snapshot, true, false).ok(),
+         "SDK configuration and turn boundaries should pass the pose check");
+  linear.target.pose.configuration = 9;
+  request.payload = linear;
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "MoveL should reject a configuration beyond CFG8");
+  request.type = robot::CommandType::kMoveC;
+  robot::MoveCPayload circular;
+  circular.target.via.joint_1_turn = -9;
+  request.payload = circular;
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "MoveC should reject an invalid via-point turn");
+  circular.target.via.joint_1_turn = 0;
+  circular.target.target.joint_6_turn = 8;
+  request.payload = circular;
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "MoveC should reject an invalid end-point turn");
+
+  snapshot.axis_count = 7;
+  request.type = robot::CommandType::kMoveL;
+  request.payload = robot::MoveLPayload{};
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "motion should require limits for every axis reported by the controller");
+  snapshot.axis_count = 6;
 
   request.type = robot::CommandType::kSetGlobalSpeed;
   request.payload = robot::SpeedPayload{51};
@@ -211,10 +292,33 @@ void TestCommandGuard() {
   Expect(!guard.Validate(request, snapshot, true, false).ok(),
          "jog should not start in automatic mode");
   snapshot.controller_mode = robot::ControllerMode::kManual;
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "T1 jog above 20 percent should be rejected even when the site permits 50");
+  snapshot.speed_ratio = 20;
   Expect(guard.Validate(request, snapshot, true, false).ok(),
-         "jog should pass its guard in manual mode");
+         "T1 jog at 20 percent should pass");
+  request.type = robot::CommandType::kSetGlobalSpeed;
+  request.payload = robot::SpeedPayload{21};
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "T1 global speed should respect the mode-specific limit");
 
   snapshot.controller_mode = robot::ControllerMode::kAutomatic;
+  Expect(guard.Validate(request, snapshot, true, false).ok(),
+         "automatic mode should accept a speed inside the site limit");
+  snapshot.lifecycle = robot::RobotLifecycleState::kPaused;
+  snapshot.paused = true;
+  request.type = robot::CommandType::kResume;
+  request.payload = std::monostate{};
+  Expect(guard.Validate(request, snapshot, true, false).ok(),
+         "a safely paused automatic motion should be resumable");
+  Expect(!robot::CommandGuard(robot::SafetyPolicy{}).Validate(
+             request, snapshot, true, false).ok(),
+         "resume should respect the motion enable policy");
+  snapshot.servo_on = false;
+  Expect(!guard.Validate(request, snapshot, true, false).ok(),
+         "resume should reject a paused robot that has lost servo power");
+  snapshot.servo_on = true;
+  snapshot.paused = false;
   snapshot.lifecycle = robot::RobotLifecycleState::kReady;
   request.type = robot::CommandType::kLoadProgram;
   request.payload = robot::ProgramPayload{"unapproved-program"};
@@ -490,14 +594,77 @@ void TestShutdownCompletesOutstandingCommands() {
          "shutdown should cancel queued commands");
 }
 
+void TestWatchdogStopRetry() {
+  using namespace std::chrono_literals;
+  auto driver = std::make_unique<robot::MockDriver>();
+  auto* mock = driver.get();
+  robot::ExecutorOptions options;
+  options.state_poll_interval = 10ms;
+  options.jog_heartbeat_timeout = 200ms;
+  robot::CommandExecutor executor(std::move(driver), TestSafetyPolicy(), options);
+  robot::ConnectionOptions connection;
+  connection.address = "mock://watchdog-retry";
+  const auto started = executor.Start(connection);
+  Expect(started.ok(), "watchdog executor should start");
+  if (!started.ok()) {
+    return;
+  }
+
+  Expect(mock->AcquireControl().ok() && mock->PowerOn().ok(),
+         "prepare the mock controller for jog");
+  mock->SetControllerMode(robot::ControllerMode::kManual);
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (executor.GetState().controller_mode != robot::ControllerMode::kManual &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+  const auto lease = executor.AcquireControlLease("watchdog-test");
+  Expect(lease.ok(), "watchdog test should obtain lease");
+  if (!lease.ok()) {
+    return;
+  }
+  auto jog = BasicRequest(robot::CommandType::kJog, "watchdog-test",
+                          lease.value().id, "watchdog-jog");
+  jog.payload = robot::JogCommand{};
+  const auto id = executor.Submit(jog);
+  Expect(id.ok(), "watchdog test should accept jog");
+  if (!id.ok()) {
+    return;
+  }
+  Expect(WaitForCommand(&executor, id.value(), robot::CommandState::kSucceeded),
+         "watchdog test should start jog");
+
+  Expect(mock->Disconnect().ok(), "simulate loss of the controller connection");
+  Expect(WaitForState(&executor, robot::RobotLifecycleState::kDisconnected),
+         "executor should observe the disconnect before the watchdog expires");
+  const auto stop_id = id.value() + 1;
+  bool saw_failed_attempt = false;
+  const auto retry_deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < retry_deadline) {
+    const auto stop = executor.GetCommand(stop_id);
+    if (stop.ok() && stop.value().result.message() == "robot is not connected") {
+      saw_failed_attempt = true;
+      break;
+    }
+    std::this_thread::sleep_for(5ms);
+  }
+  Expect(saw_failed_attempt, "watchdog stop should record a disconnected attempt");
+  Expect(mock->Connect(connection).ok(), "restore mock controller connection");
+  Expect(WaitForCommand(&executor, stop_id, robot::CommandState::kSucceeded),
+         "same watchdog stop should succeed after reconnection");
+  Expect(!executor.GetCommand(stop_id + 1).ok(), "retry must reuse one stop record");
+}
+
 }  // namespace
 
 int main() {
   TestYamlConfiguration();
+  TestEfortProfileLimits();
   TestStateMachine();
   TestControlLease();
   TestCommandGuard();
   TestCommandExecutor();
+  TestWatchdogStopRetry();
   TestShutdownCompletesOutstandingCommands();
   if (g_failures == 0) {
     std::cout << "All robot-manager tests passed\n";

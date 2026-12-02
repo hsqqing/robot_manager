@@ -15,12 +15,15 @@ class CommandGuard {
   Status Validate(const CommandRequest& request, const RobotSnapshot& snapshot,
                   bool lease_valid, bool jog_active) const;
 
- private:
+  // 支持命令行工具在上电前校验关节目标和运动参数，执行时仍须检查实时状态。
   Status ValidateMoveJ(const MoveJPayload& payload) const;
+
+ private:
   Status ValidateMoveL(const MoveLPayload& payload) const;
   Status ValidateMoveC(const MoveCPayload& payload) const;
-  Status ValidateCommonMotion(const RobotSnapshot& snapshot,
-                              bool lease_valid) const;
+  Status ValidateCommonMotion(
+      const RobotSnapshot& snapshot, bool lease_valid,
+      RobotLifecycleState required_state = RobotLifecycleState::kReady) const;
 
   SafetyPolicy policy_;
 };

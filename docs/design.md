@@ -623,8 +623,8 @@ limits:
   maximum_linear_speed_mm_per_second: 500
   joint_limits_deg:
     - -170:170
-    - -90:140
-    - -155:80
+    - -90:90
+    - -60:80
     - -185:185
     - -120:120
     - -350:350
@@ -775,14 +775,14 @@ V2.7.4；正式发布前必须向厂商确认这一组合。动态库中还混�
 `libEftSdk.so`、`liblog4cpp.so`、`librlibcpp.bcc.so.1` 和
 `librlibcpp.tool.so.1`。
 
-实现采用非阻塞 `MJOINT`、`MLIN`、`MCIRC` 并轮询 `GetMoveState` 判定完成；
+实现采用非阻塞 `MJOINT`、`MLIN`、`MCIRC`，并通过状态轮询跟踪执行。
 `MJOINT` 使用角度和 1-100% 速度，笛卡尔运动使用毫米、角度及 TCP 速度。
 点动必须在 300 ms 内续心跳，否则服务自动提交受控停止。SDK 没有独立的
 Quick Stop 接口，因此服务明确拒绝 `QUICK_STOP`，不把 `MOVEHOLD` 冒充为
 安全停机。
 
-三款型号的额定负载和工作半径只作为设备元数据。SDK 未附带可直接验证的现场
-关节限位，服务不会按型号名称猜测限位；默认 `limits.motion_enabled: false`，
+ER7-900 配置的各轴范围须处于机械手册表 2-2 规定的行程内。现场软限位仍须
+单独核验。默认 `limits.motion_enabled: false`，
 只有配置并确认六轴限位后才能启用真实运动。MoveL/MoveC 还要求配置经过现场
 确认的 XYZ 工作区，SDK 的“目标可达”不能替代工作单元安全包络。控制器程序还受独立的
 `limits.program_execution_enabled: false` 开关保护，因为程序内部轨迹无法由

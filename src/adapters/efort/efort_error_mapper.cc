@@ -48,6 +48,14 @@ std::string ErrorMessage(int vendor_code) {
       return "controller rejected the motion command";
     case ERROR_ENABLE_API_CONTROL_FAILED:
       return "changing API control state failed";
+    case ERROR_THIRD_FILE_NOTEXIST:
+      return "controller program file does not exist";
+    case ERROR_THIRD_FILE_EXIST:
+      return "controller program file already exists";
+    case ERROR_DEVICE_NOT_EXIST:
+      return "SDK device does not exist";
+    case ERROR_DEVICE_EXIT:
+      return "SDK device already exists";
     case ERROR_THIRD_OPERATION_TIME_OUT:
       return "SDK operation timed out";
     case ERROR_ROBOT_NOT_IN_POSITION:
@@ -90,6 +98,17 @@ Status MapEfortError(int vendor_code, const std::string& operation) {
     case ERROR_THIRD_OPERATION_TIME_OUT:
       code = StatusCode::kDeadlineExceeded;
       break;
+    case ERROR_THIRD_FILE_NOTEXIST:
+    case ERROR_DEVICE_NOT_EXIST:
+      code = StatusCode::kNotFound;
+      break;
+    case ERROR_THIRD_FILE_EXIST:
+    case ERROR_DEVICE_EXIT:
+      code = StatusCode::kAlreadyExists;
+      break;
+    case ERROR_MEMORY_LACK:
+      code = StatusCode::kResourceExhausted;
+      break;
     case ERROR_CUR_MODE_NOT_SUPPORT:
     case ERROR_SERVO_ON_FAILED:
     case ERROR_POWER_OFF_FAILED:
@@ -110,6 +129,7 @@ Status MapEfortError(int vendor_code, const std::string& operation) {
       break;
   }
 
+  // 上层按统一状态码处理，现场诊断可用调用名和原始 SDK 错误码核对厂商手册。
   return Status(code, operation + ": " + ErrorMessage(vendor_code),
                 vendor_code);
 }

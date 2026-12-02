@@ -49,9 +49,9 @@ enum class JogDirection { kNegative = -1, kPositive = 1 };
 struct ConnectionOptions {
   std::string robot_id;
   std::string address;
-  // Opaque vendor model identifier. The selected adapter validates it.
+  // 厂商型号由所选驱动与控制器实报型号核对。
   std::string expected_model;
-  // Zero means the adapter decides; non-zero requests an exact axis count.
+  // 填 0 时由驱动确定轴数，非零时要求轴数完全匹配。
   std::size_t expected_axis_count = 0;
   bool verify_sdk_version = true;
   bool sdk_debug_logging = false;
@@ -119,6 +119,12 @@ struct Alarm {
   std::string message;
 };
 
+// 控制器程序的终态用于区分正常结束和中途停止。kUnreported 表示驱动未提供此反馈。
+enum class ProgramCompletion { kUnreported, kPending, kStopped, kEnded };
+
+// 当前单点指令的执行进度。kPending 表示驱动已接受指令，仍需等待运动或到位反馈。
+enum class PointMotionProgress { kUnreported, kPending, kMoving, kComplete };
+
 struct RobotSnapshot {
   // 状态由轮询线程生成后整体复制给读者。observed_at 使用 steady_clock，
   // 可安全计算新鲜度，不受系统时间校准影响。
@@ -141,7 +147,10 @@ struct RobotSnapshot {
   std::string active_tool;
   std::string active_work_object;
   JointPosition joints;
+  // EFORT 快照中的 TCP 位姿基于机器人基坐标系，工件名称仅标识当前激活的工件。
   CartesianPose tcp_pose;
+  ProgramCompletion program_completion = ProgramCompletion::kUnreported;
+  PointMotionProgress point_motion = PointMotionProgress::kUnreported;
 };
 
 struct JointLimit {
@@ -171,6 +180,8 @@ struct SafetyPolicy {
   std::string cartesian_workspace_frame = "wobj0";
   std::vector<std::uint32_t> writable_digital_outputs;
   std::vector<std::string> approved_programs;
+  // 手动低速模式下控制器允许的全局倍率上限，由对应机型配置提供。
+  int maximum_manual_speed_percent = 100;
 };
 
 }  // namespace robot

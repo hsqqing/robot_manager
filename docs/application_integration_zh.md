@@ -98,8 +98,9 @@ service:
 robot:
   id: er7-900-01
   driver: efort
-  address: 192.168.1.13
+  address: 192.168.1.12
   model: ER7-900
+  axis_count: 6
 
 control_lease:
   ttl_ms: 3000
@@ -140,7 +141,7 @@ main
                       └─ RunGrpcServer
 ```
 
-EFORT 驱动连接时会执行 `ConnectRobot`，读取 `GetCurrentRobotType`，并将实际控制器型号与配置中的 `robot.model` 比较。型号不匹配时服务启动失败。
+EC2-C 控制柜的外部通信口是 ETH3B（LAN），出厂地址为 `192.168.1.12`，改过地址的现场应填控制柜的实际值。示教器的默认地址是 `192.168.1.13`。连接成功后，EFORT 驱动用 `GetCurrentRobotType` 核对配置型号，型号不匹配时退出。依据为《EC2-C 型控制柜电气使用维护手册》表 4.4.7 和《ER 系列机器人操作手册》中的网络配置说明。
 
 ### 3.3 systemd 部署
 
@@ -220,7 +221,7 @@ print(current.expires_in_ms, current.expires_at.ToJsonString())
 
 ### 4.4 不要并发提交多个运动命令
 
-服务同一时间只允许一个运动命令处于排队或执行状态。第二个 MoveJ/MoveL/MoveC/StartProgram 会返回 `RESOURCE_EXHAUSTED`。
+服务同一时间只允许一个运动命令处于排队或执行状态。第二个 MoveJ/MoveL/MoveC/StartProgram 会返回 `RESOURCE_EXHAUSTED`。在 ER7-900 上，如果短笛卡尔动作在两次采样之间完成，或极短程序的终态与上一次相同且未采到本次运行状态，服务可能返回超时。遇到这种结果应先核对实际位姿或程序状态，再决定下一步动作。
 
 `Stop` 会被放到队列最前面，并且可以在运动期间执行。应用不应通过快速连续提交多个目标点来实现轨迹跟踪；需要轨迹规划时，应由上层生成经验证的轨迹，并按服务允许的命令模型执行。
 
@@ -320,7 +321,7 @@ limits:
   joint_limits_deg:
     - -170:170
     - -100:100
-    - -150:150
+    - -60:150
     - -180:180
     - -120:120
     - -360:360
@@ -615,6 +616,8 @@ stub.ReleaseControlLease(
 
 ### 9.2 上电和下电
 
+ER7-900 的远程上电要求自动模式。手动示教时按操作手册使用示教器上的使能开关。下电请求按控制器实际钥匙模式选择 SDK 接口。
+
 ```python
 # 上电
 accepted = stub.PowerOn(
@@ -642,7 +645,7 @@ accepted = stub.SetSpeed(
 wait_command(stub, accepted.command_id)
 ```
 
-最终速度必须同时满足：服务配置中的最大速度、EFORT SDK 允许的 `1..100` 范围以及现场安全要求。
+服务按站点限值检查速度。EFORT 手动低速模式（T1）的全局倍率上限为 20%，站点可以设得更低。《ER 系列机器人安全手册》第 7 页还规定，示教后的轨迹确认速度应不超过 250 mm/s。现场应单独核验控制器的实际限速。
 
 ### 9.4 MoveJ
 
@@ -673,6 +676,8 @@ MoveJ 要求：
 - 机器人必须处于自动模式、Ready、伺服开启且没有报警或急停。
 
 ### 9.5 MoveL
+
+MoveL 和 MoveC 的目标以请求中的工件坐标系为基准。EFORT 的 `GetState` 快照中，`tcp_pose` 是基坐标系下的 TCP 位姿，`active_work_object` 是当前工件名称。使用有偏移的工件时，应先做坐标变换再将读数用作目标。
 
 ```python
 move = pb.MoveLRequest(
@@ -708,7 +713,7 @@ limits:
   joint_limits_deg:
     - -170:170
     - -100:100
-    - -150:150
+    - -60:150
     - -180:180
     - -120:120
     - -360:360
@@ -719,7 +724,7 @@ limits:
     z_mm: 0:1500
 ```
 
-`work_object_name` 必须与 `cartesian_workspace.frame` 完全一致。服务只检查配置的 XYZ 工作空间，不把 SDK 的可达性检查当作安全围栏；实际工作空间必须由现场确认。
+上例数值仅演示格式。ER7-900 各轴的机械行程见机械手册表 2-2，现场软限位和工作空间需单独核验。`work_object_name` 必须与 `cartesian_workspace.frame` 一致。EFORT 非阻塞 MoveL 要求 `configuration`、`joint_1_turn`、`joint_4_turn`、`joint_6_turn` 均为零。任一字段非零，驱动会在下发前返回失败。
 
 ### 9.6 MoveC
 
@@ -757,9 +762,11 @@ accepted = stub.MoveC(move, timeout=5)
 wait_command(stub, accepted.command_id, timeout_seconds=70)
 ```
 
-`via` 和 `end` 使用相同的工具和工件坐标系。两个目标都必须在配置的 Cartesian workspace 内，并且会分别经过 EFORT SDK 的目标检查。
+`via` 和 `end` 使用相同的工具和工件坐标系。服务检查两个点的工作空间边界，并将各自的构型和圈数原样用于 SDK 可达性检查及下发。两个点都在边界内，圆弧中间仍可能越界，完整轨迹和碰撞间隙需在现场验证。
 
 ### 9.7 Hold、Resume 和 Stop
+
+EFORT 的 Hold 和 Resume 用于非阻塞 SDK 单点运动。恢复要求当前租约拥有该运动，且运动策略、模式、控制权和伺服仍满足运行条件。RPL 程序使用 StopProgram。
 
 Hold：
 
@@ -806,7 +813,7 @@ Jog 需要：
 
 - 有效控制租约；
 - API 控制权；
-- 机器人处于手动模式；
+- 机器人处于手动低速模式 T1；
 - 伺服开启；
 - 没有急停或报警；
 - 已开启运动策略和关节限位；
@@ -828,7 +835,7 @@ accepted = stub.Jog(
 wait_command(stub, accepted.command_id)
 ```
 
-继续点动时必须使用新幂等键，例如 `client-001-jog-0002`。默认 watchdog 为 300 ms，因此应用应根据网络和系统调度情况，以小于 300 ms 的周期发送新的逻辑命令。
+继续点动时必须使用新幂等键，例如 `client-001-jog-0002`。默认 watchdog 为 300 ms，因此应用应根据网络和系统调度情况，以小于 300 ms 的周期发送新的逻辑命令。SDK V2.8 的 `SetJogMode` 支持本服务的关节、机器人、工具、用户坐标，选择 WORLD 将返回失败。
 
 停止点动：
 
@@ -901,7 +908,7 @@ wait_command(stub, accepted.command_id)
 limits:
   program_execution_enabled: true
   approved_programs:
-    - loading-cycle-v1
+    - loading-cycle-v1.xpl
 ```
 
 加载程序：
@@ -910,14 +917,14 @@ limits:
 accepted = stub.LoadProgram(
     pb.LoadProgramRequest(
         context=command_context(lease_id, "client-001-load-program-0001", 30000),
-        name="loading-cycle-v1",
+        name="loading-cycle-v1.xpl",
     ),
     timeout=5,
 )
 result = wait_command(stub, accepted.command_id)
 ```
 
-只有当前服务进程成功加载过的批准程序才允许启动：
+服务等待加载完成。启动时 EFORT 驱动按当前连接保存的已批准文件名重新加载并运行，从而避免示教器中途切换程序后误启动其他文件。
 
 ```python
 accepted = stub.StartProgram(
@@ -1039,9 +1046,10 @@ grpcurl -plaintext \
   127.0.0.1:50051 robot.v1.RobotControlService/AcquireControlLease
 ```
 
-提交受控停止：
+每次新的停止动作生成一个键。同一次 RPC 结果不明、需要重试时，保留原来的 `STOP_KEY`。
 
 ```bash
+STOP_KEY=$(cat /proc/sys/kernel/random/uuid)
 grpcurl -plaintext \
   -import-path api/proto \
   -proto robot/v1/robot.proto \
@@ -1049,7 +1057,7 @@ grpcurl -plaintext \
     "context":{
       "robot_id":"er7-900-01",
       "client_id":"grpcurl",
-      "idempotency_key":"grpcurl-stop-001",
+      "idempotency_key":"'"$STOP_KEY"'",
       "timeout_ms":10000
     },
     "mode":"STOP_MODE_CONTROLLED"
@@ -1170,13 +1178,13 @@ CommandExecutor::WorkerLoop
         ├─ IRobotDriver::MoveJ
         └─ EfortDriver::MoveJ
               │
-              ├─ EFORT CheckTarget(RobotJoint)
+              ├─ EFORT CheckTarget(PointJ)
               └─ EFORT MJOINT
                     │
                     ▼
                   控制器
 
-PollLoop ── GetMoveState / ReadState ──► 更新 RobotSnapshot
+PollLoop ── ReadState ──────────────────► 更新 RobotSnapshot
                                       └─► MoveJ 完成后命令变为 SUCCEEDED
 ```
 
@@ -1219,7 +1227,190 @@ PollLoop ── GetMoveState / ReadState ──► 更新 RobotSnapshot
 - [ ] 进程退出、网络断开和租约失效时执行停止/收尾流程；
 - [ ] 不把 gRPC 明文开发配置带入生产网络。
 
-## 16. 相关源码和文档
+## 16. ER7-900 真机测试方案
+
+使用交互式测试终端逐项验收全部 14 个 Graph 节点，见[ER7-900 真机节点测试指南](testing_zh.md)。本节用于通过 gRPC 验收往返运动、受控停止、MoveL 和下电，全程由一个 `robot-manager` 连接控制柜。
+
+开工前按铭牌确认机型。ER7-900 为六轴、额定负载 7 kg、最大工作半径 911 mm，机械行程见随仓手册表 2-2。[随仓机型手册](../3rdparty/efort_sdk/docs/ER7-900/) · [厂家产品参数](https://www.efort.com.cn/web/upload/2024/09/06/17255881622688kiogd.pdf)
+
+### 16.1 准备工位和配置
+
+1. 由现场示教员在 T1 模式记录起点 A 和相邻目标 B 的 **J1～J6 绝对角度，单位为度**。首轮选只改变一个关节的短行程，在当前工具、负载和工装下核实去程、回程及停止余量。将机械臂停在 A。记录工具名、工件名及本次验收允许的位置误差。
+2. 核对急停、安全门和使能开关，清空运动区。自动运行时人员在围栏外，观察员可触及急停。《ER 系列机器人安全手册》第 7 页规定，示教后首次确认轨迹时速度不超过 250 mm/s。下面的百分比是控制指令参数，实际 TCP 速度另行核对。
+3. 在项目根目录构建并创建独立的测试配置。若 systemd 已在管理此控制器，使用现有实例，或在现场切换到前台实例后再继续。以下命令按前台实例和本机回环 gRPC 编写。
+
+```bash
+cmake --preset linux-efort-release
+cmake --build --preset linux-efort-release -j4
+ctest --preset linux-efort-release --output-on-failure
+mkdir -p build/er7-hil
+cp -n config/robots/er7_900.yaml build/er7-hil/robot.yaml
+vi build/er7-hil/robot.yaml
+./build/linux-efort-release/robot-manager --config build/er7-hil/robot.yaml
+```
+
+第一次启动保持 `motion_enabled: false`。核对 `robot.address` 是控制柜实际地址（ETH3B 出厂为 `192.168.1.12`）、`model: ER7-900`、`axis_count: 6`、`verify_sdk_version: true`。保留 `program_execution_enabled: false` 和空的输出白名单。
+
+### 16.2 只读基线
+
+按第 6 节准备 Python 环境和本仓库的 proto 绑定。在终端 B 的项目根目录启动交互会话。以下 Python 代码块在同一会话内按步骤执行。
+
+```bash
+source .venv/bin/activate
+PYTHONPATH=tools:/tmp/robot_manager_python python -q
+```
+
+```python
+import threading, time, uuid
+from types import SimpleNamespace
+import grpc
+from robot.v1 import common_pb2 as common, lease_pb2 as leases, robot_pb2 as pb
+from robot.v1.robot_pb2_grpc import RobotControlServiceStub
+from robot_debug_client import renew_loop, wait_command, wait_control_state
+
+robot_id, client = "er7-900-01", "hil-operator"
+channel = grpc.insecure_channel("127.0.0.1:50051")
+stub = RobotControlServiceStub(channel)
+query = pb.GetStateRequest(robot_id=robot_id)
+
+def state():
+    return stub.GetState(query, timeout=3, wait_for_ready=True)
+
+def observe(check, seconds=5):
+    previous = state().sequence
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        s = state()
+        if s.sequence > previous and s.connected and not s.state_stale and check(s):
+            return s
+        time.sleep(0.05)
+    raise TimeoutError("未在新的有效快照中观察到预期状态")
+
+def context(lease_id=""):
+    key = uuid.uuid4().hex
+    print("idempotency_key =", key)
+    return pb.CommandContext(robot_id=robot_id, client_id=client, lease_id=lease_id,
+                             idempotency_key=key, timeout_ms=30000)
+
+def finish(ticket, expected=pb.COMMAND_STATE_SUCCEEDED):
+    print("command_id =", ticket.command_id)
+    record = wait_command(stub, robot_id, ticket.command_id, 35)
+    if record.state != expected:
+        raise RuntimeError(pb.CommandState.Name(record.state))
+    return record
+
+def stop():
+    return finish(stub.Stop(pb.StopRequest(context=context(), mode=pb.STOP_MODE_CONTROLLED), timeout=3))
+
+print(state())
+print(stub.ReadAlarms(query, timeout=3))
+```
+
+再执行一次 `print(state())`。应看到 `connected` 为真、`sequence` 递增、状态新鲜、无急停或报警、六个 `joints.degrees` 与示教器一致。Protobuf 文本可能省略值为零或假的字段，可直接读取 `state().state_stale` 等属性。型号不符、报警、姿态读数不符或通信不稳定时，到此结束测试。
+
+在终端 A 停止只读服务，编辑同一份测试配置后重启。在 `limits.joint_limits_deg` 中按 J1～J6 顺序填六个现场核准的 `"min:max"`，再设置 `motion_enabled: true`。本例使用经过现场批准的 5% 全局倍率和 5% MoveJ 速度，站点上限更低时相应调低。测 MoveL 时，还需在 `cartesian_workspace` 填入实测的 `frame` 和 `x_mm/y_mm/z_mm`。配置在服务启动时加载。重启后重新执行 `print(state())`，核对仍在 A、处于自动模式、已停止且无暂停或运行中的程序。
+
+### 16.3 取得控制、低速关节移动和回程
+
+终端 B 中获取写租约，按服务返回的有效期续租。各个代码块单独执行。前一步未达到预期就停止后续步骤。
+
+```python
+lease = stub.AcquireControlLease(leases.AcquireControlLeaseRequest(robot_id=robot_id, client_id=client), timeout=3)
+renew_stop = threading.Event()
+args = SimpleNamespace(robot_id=robot_id, client_id=client, lease_ttl_ms=lease.expires_in_ms)
+renew_thread = threading.Thread(target=renew_loop, args=(stub, args, lease.lease_id, renew_stop), daemon=True)
+renew_thread.start()
+
+def write_context():
+    if renew_stop.is_set():
+        raise RuntimeError("续租已停止，请检查控制器状态")
+    return context(lease.lease_id)
+
+finish(stub.AcquireApiControl(write_context(), timeout=3))
+wait_control_state(stub, robot_id, 5)
+finish(stub.SetSpeed(pb.SetSpeedRequest(context=write_context(), ratio=5), timeout=3))
+print(observe(lambda s: s.api_control and s.speed_ratio == 5))
+```
+
+确认新的快照中 `speed_ratio == 5`、`api_control` 为真、围栏外的观察员就位，再执行上电。
+
+```python
+finish(stub.PowerOn(write_context(), timeout=3))
+wait_control_state(stub, robot_id, 5, require_servo=True)
+s = observe(lambda s: s.lifecycle == pb.LIFECYCLE_STATE_READY)
+A = list(s.joints.degrees)
+print("起点 A", A, "工具", s.active_tool, "工件", s.active_work_object)
+tool, frame = s.active_tool, s.active_work_object
+B = list(map(float, input("输入已示教的 B 点 J1～J6，空格分隔：").split()))
+assert len(A) == len(B) == 6 and A != B and tool and frame
+
+def movej(point):
+    target = common.JointTarget(position=common.JointPosition(degrees=point), tool_name=tool, work_object_name=frame)
+    profile = common.JointMotionProfile(speed_percent=5, blend=0)
+    return stub.MoveJ(pb.MoveJRequest(context=write_context(), target=target, profile=profile), timeout=3)
+
+print("A → B", A, B)
+```
+
+逐轴对照示教记录，确认目标方向、幅度和坐标系，再发出第一条移动命令。
+
+```python
+ticket = movej(B)
+finish(ticket)
+s = observe(lambda s: not s.moving)
+print(s.sequence, list(s.joints.degrees))
+```
+
+通过条件为命令终态 `SUCCEEDED`、新鲜快照中 `moving == False`，且示教器及六轴读数在现场约定误差内到达 B。单独核准回程后执行 `finish(movej(A))`，用相同标准核对 A。若 RPC 超时或返回 `TIMED_OUT`，记录已有的 `command_id`，查询 `GetCommand` 并核对现场位置；任何一次重试同一逻辑命令都必须使用原请求的幂等键，不可直接再次调用 `movej`。
+
+### 16.4 受控停止和直线移动
+
+**受控停止**。在 A 选择一段已示教、能观察到运动的低速 A→B 路径。先在终端 B 发送 `interrupted = movej(B)`，保留返回值。观察到运动后立即执行下句；可让第二终端预先完成 16.2，只粘贴 `stop()` 即可独立发停。
+
+```python
+stop()
+print(observe(lambda s: not s.moving and not s.paused and not s.program_running))
+finish(interrupted, expected=pb.COMMAND_STATE_STOPPED)
+```
+
+通过条件为 Stop 成功、原移动终态为 `STOPPED`、实际机械臂静止且后续快照无重新启动。若原命令已 `SUCCEEDED`，说明停止晚于到位，本次未验证中途停止。记录实际停点，从该位置重新核准路径。出现异常方向、越界趋势、通信中断且运动未停时，由观察员使用硬件急停。
+
+**选测暂停与恢复**。重新确认起点和剩余路径后，在同一持租终端发送 `held = movej(B)`。观察到运动时执行 `finish(stub.Hold(write_context(), timeout=3))`，再用 `observe(lambda s: s.paused and not s.moving)` 确认暂停。现场允许继续时，执行 `finish(stub.Resume(write_context(), timeout=3))` 和 `finish(held)`，确认仍是原命令到达 B。暂停时间计入原运动的 30 秒预算；超时或状态不明时先停止并核实实际位置。
+
+**MoveL**。在已核准的起始姿态，从示教器读取同一工具和工件下已验证的直线目标。确认整段直线有间隙，工件名与配置的工作空间一致。输入 XYZ 的单位为 mm，ABC 的单位为度。快照的 `tcp_pose` 是基坐标系读数；有偏移的工件应在其工件系内读目标。为非阻塞 MoveL 选用适合默认构型的路径，四个构型和圈数字段均为零。
+
+```python
+x, y, z, a, b, c = map(float, input("输入已示教的工件系目标 X Y Z A B C：").split())
+pose = common.CartesianPose(x_mm=x, y_mm=y, z_mm=z, a_deg=a, b_deg=b, c_deg=c)
+target = common.CartesianTarget(pose=pose, tool_name=tool, work_object_name=frame)
+profile = common.CartesianMotionProfile(speed_mm_per_second=5, blend_mm=0)
+linear = pb.MoveLRequest(context=write_context(), target=target, profile=profile)
+print(linear.target, linear.profile)
+```
+
+复核目标和速度后单独执行 `finish(stub.MoveL(linear, timeout=3))`。观察直线方向、停止位置，在示教器同一工件系下核对实际 TCP 与目标。若动作短到两次轮询之间已完成，命令可能超时，按 16.3 的超时流程处理。
+
+### 16.5 收尾与记录
+
+机械臂静止后，在原持租终端执行下电。等待新的状态快照确认 `servo_on == False`，再释放控制权。若已失去租约，在示教器确认停止并按现场规程下电。
+
+```python
+finish(stub.PowerOff(write_context(), timeout=3))
+print(observe(lambda s: not s.servo_on))
+```
+
+```python
+finish(stub.ReleaseApiControl(write_context(), timeout=3))
+renew_stop.set()
+renew_thread.join()
+stub.ReleaseControlLease(leases.ReleaseControlLeaseRequest(robot_id=robot_id, client_id=client, lease_id=lease.lease_id), timeout=3)
+print(state())
+channel.close()
+```
+
+保存型号、固件、服务版本、测试配置、工具/工件、A/B 及实测位置、各 `command_id`、终态、厂商错误码和停止观察结果。停止测试服务，将测试配置中的 `motion_enabled` 恢复为 `false`；需要继续监控时，重新启动后核对状态。
+
+## 17. 相关源码和文档
 
 - 接口定义：[`api/proto/robot/v1/`](../api/proto/robot/v1/)
 - 服务启动入口：[`apps/robot_manager/main.cc`](../apps/robot_manager/main.cc)

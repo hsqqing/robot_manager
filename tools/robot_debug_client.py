@@ -30,6 +30,7 @@ TERMINAL = {
 def wait_command(stub, robot_id, command_id, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        # 收到 command_id 后仍需轮询至终态，核对状态码并输出厂商错误码供诊断。
         result = stub.GetCommand(
             pb.GetCommandRequest(robot_id=robot_id, command_id=command_id),
             timeout=3,
@@ -68,6 +69,7 @@ def wait_control_state(stub, robot_id, timeout, require_servo=False):
 
 
 def renew_loop(stub, args, lease_id, stop_event):
+    # 毫秒换算为秒后取租期的三分之一，给网络往返和调度留出时间。
     while not stop_event.wait(args.lease_ttl_ms / 3000.0):
         try:
             lease = stub.RenewControlLease(

@@ -8,8 +8,7 @@ import "robot/v1/common.proto";
 import "robot/v1/lease.proto";
 
 service RobotControlService {
-  // AcquireControlLease grants a writer lease. AcquireApiControl and PowerOn
-  // are separate controller actions. Stop can be submitted without a lease.
+  // 写租约、SDK 控制权、伺服上电依次独立获取。受控停止允许无租约提交。
   rpc AcquireControlLease(AcquireControlLeaseRequest)
       returns (ControlLease);
   rpc RenewControlLease(RenewControlLeaseRequest) returns (ControlLease);
@@ -17,7 +16,7 @@ service RobotControlService {
       returns (google.protobuf.Empty);
   rpc QueryLease(QueryLeaseRequest) returns (ControlLease);
 
-  // Each action returns the accepted command ID. GetCommand reports completion.
+  // 动作 RPC 返回已受理的命令编号；通过 GetCommand 查询终态及厂商错误码。
   rpc MoveJ(MoveJRequest) returns (CommandAccepted);
   rpc MoveL(MoveLRequest) returns (CommandAccepted);
   rpc MoveC(MoveCRequest) returns (CommandAccepted);
@@ -191,6 +190,7 @@ message RobotState {
   string active_tool = 15;
   string active_work_object = 16;
   JointPosition joints = 17;
+  // EFORT 返回基坐标系下的实际 TCP 位姿，active_work_object 仅报告当前激活的工件。
   CartesianPose tcp_pose = 18;
   bool program_running = 19;
   ControllerMode controller_mode = 20;

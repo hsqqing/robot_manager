@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "efort_model.h"
+
 #define RYML_SINGLE_HDR_DEFINE_NOW
 #include <ryml_all.hpp>
 
@@ -27,6 +29,40 @@ namespace {
 
 Status ConfigError(const std::string& message) {
   return Status(StatusCode::kInvalidArgument, "configuration: " + message);
+}
+
+Status ValidateEfortProfile(const ServiceConfig& config) {
+  const auto& limits = config.safety_policy.joint_limits;
+  const auto axis_count = config.connection.expected_axis_count;
+  if ((axis_count != 0 && axis_count != kEfortAxisCount) ||
+      (!limits.empty() && limits.size() != kEfortAxisCount)) {
+    return ConfigError("the EFORT adapter requires six primary axes");
+  }
+  for (auto index : config.safety_policy.writable_digital_outputs) {
+    if (index >= kEfortDigitalIoCount) {
+      return ConfigError("EFORT writable digital output must be in [0, 175]");
+    }
+  }
+  const auto model = EfortModelIdentifier(config.connection.expected_model);
+  if (model.empty()) {
+    return ConfigError("robot.model requires an EFORT model identifier");
+  }
+  if (model == "ER7900") {
+    // 按 ER7-900 机械手册 V1.8.4 表 2-2 核对 J1～J6 的行程（度）。
+    // 此表只用于拒绝越界配置，启用运动仍需填写本工作站核定的六轴软限位。
+    constexpr std::array<JointLimit, kEfortAxisCount> travel = {{
+        {-170, 170}, {-135, 100}, {-75, 200},
+        {-190, 190}, {-120, 120}, {-360, 360},
+    }};
+    for (std::size_t i = 0; i < limits.size(); ++i) {
+      if (limits[i].minimum_deg < travel[i].minimum_deg ||
+          limits[i].maximum_deg > travel[i].maximum_deg) {
+        return ConfigError("limits.joint_limits_deg exceeds ER7-900 J" +
+                           std::to_string(i + 1) + " travel");
+      }
+    }
+  }
+  return Status::Ok();
 }
 
 std::string YamlString(ryml::csubstr value) {
@@ -439,6 +475,7 @@ StatusOr<ServiceConfig> LoadServiceConfig(const std::string& path) {
                              y_range != document.value().scalars.end() ||
                              z_range != document.value().scalars.end();
   if (has_workspace) {
+    // 三个轴向范围和工件坐标系须完整配置，避免在错误的参考系中检查目标。
     if (frame == document.value().scalars.end() || frame->second.empty() ||
         x_range == document.value().scalars.end() ||
         y_range == document.value().scalars.end() ||
@@ -483,6 +520,12 @@ StatusOr<ServiceConfig> LoadServiceConfig(const std::string& path) {
     return ConfigError("program execution requires approved programs");
   }
 
+  if (config.driver_name == "efort") {
+    const Status status = ValidateEfortProfile(config);
+    if (!status.ok()) return status;
+    // 《ER 系列机器人操作手册》V3.8.0-4 §5.5.5 规定 T1 的全局倍率上限为 20%。
+    config.safety_policy.maximum_manual_speed_percent = kEfortT1MaxSpeedPercent;
+  }
   return config;
 }
 

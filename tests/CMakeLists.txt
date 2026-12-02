@@ -11,6 +11,18 @@ add_test(NAME robot_unit_tests COMMAND robot_unit_tests)
 set_tests_properties(robot_unit_tests PROPERTIES
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
+if(ROBOT_ENABLE_EFORT)
+  # 使用真实 SDK 的函数签名和测试替身，检查驱动下发参数及状态转换，无需接入真机。
+  foreach(test IN ITEMS efort_motion_tests efort_state_tests)
+    add_executable(${test} unit/${test}.cc)
+    target_link_libraries(${test} PRIVATE robot_efort)
+    target_include_directories(${test} PRIVATE "${PROJECT_SOURCE_DIR}/src/adapters/efort")
+    target_include_directories(${test} SYSTEM PRIVATE "${EFORT_SDK_INCLUDE_DIR}")
+    robot_enable_warnings(${test})
+    add_test(NAME ${test} COMMAND ${test})
+  endforeach()
+endif()
+
 if(ROBOT_BUILD_APPS AND ROBOT_ENABLE_EFORT)
   add_test(NAME robot_manager_efort_startup COMMAND robot-manager --version)
 endif()
