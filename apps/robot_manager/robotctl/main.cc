@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 
+#include "robot/types/source_location.h"
 #include "robot/version.h"
 
 #ifdef ROBOT_HAS_GRPC
@@ -41,7 +42,8 @@ int PrintState(const std::string& endpoint, const std::string& robot_id) {
   grpc::ClientContext context;
   const grpc::Status status = stub->GetState(&context, request, &response);
   if (!status.ok()) {
-    std::cerr << "GetState failed: " << status.error_message() << '\n';
+    std::cerr << "GetState failed: " << status.error_message() << ' '
+              << robot::SourceLocation::Current() << '\n';
     return 1;
   }
   std::cout << "robot_id=" << response.robot_id()
@@ -49,7 +51,8 @@ int PrintState(const std::string& endpoint, const std::string& robot_id) {
             << " state=" << response.lifecycle()
             << " connected=" << response.connected()
             << " servo=" << response.servo_on()
-            << " moving=" << response.moving() << '\n';
+            << " moving=" << response.moving()
+            << " source=" << robot::SourceLocation::Current() << '\n';
   return 0;
 }
 #endif
@@ -64,7 +67,8 @@ int main(int argc, char* argv[]) {
 #ifdef ROBOT_HAS_GRPC
     return PrintState(argv[2], argv[3]);
 #else
-    std::cerr << "robotctl was built without gRPC support\n";
+    std::cerr << "robotctl was built without gRPC support "
+              << robot::SourceLocation::Current() << '\n';
     return 2;
 #endif
   }

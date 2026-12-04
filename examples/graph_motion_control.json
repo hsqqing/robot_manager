@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "workflow_id": "mock_motion_control",
+  "revision": 1,
+  "plugins": [
+    "build/linux-efort-release/nodes/robot/move_l/1.0.0/move_l.so",
+    "build/linux-efort-release/nodes/robot/hold/1.0.0/hold.so",
+    "build/linux-efort-release/nodes/robot/resume/1.0.0/resume.so",
+    "build/linux-efort-release/nodes/robot/stop/1.0.0/stop.so"
+  ],
+  "nodes": [
+    {
+      "id": "move",
+      "type": "move_l",
+      "execution_mode": "per_input",
+      "parameters": {
+        "grpc": {"endpoint": "127.0.0.1:50061", "robot_id": "mock-robot-01"},
+        "target": [2, 0, 1, 0, 0, 0],
+        "tool": "tool0",
+        "work_object": "wobj0",
+        "profile": {"speed_mm_per_second": 5}
+      }
+    },
+    {
+      "id": "pause",
+      "type": "hold",
+      "execution_mode": "per_input",
+      "parameters": {
+        "grpc": {"endpoint": "127.0.0.1:50061", "robot_id": "mock-robot-01"}
+      }
+    },
+    {
+      "id": "continue",
+      "type": "resume",
+      "execution_mode": "per_input",
+      "parameters": {
+        "grpc": {"endpoint": "127.0.0.1:50061", "robot_id": "mock-robot-01"}
+      }
+    },
+    {
+      "id": "halt",
+      "type": "stop",
+      "execution_mode": "per_input",
+      "parameters": {
+        "grpc": {"endpoint": "127.0.0.1:50061", "robot_id": "mock-robot-01"},
+        "mode": 0
+      }
+    }
+  ],
+  "edges": [],
+  "completion": {
+    "op": "all",
+    "conditions": [{"kind": "task_verified", "task_ids": ["move"]}]
+  }
+}

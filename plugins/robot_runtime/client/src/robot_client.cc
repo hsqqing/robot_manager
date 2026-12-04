@@ -472,18 +472,33 @@ Status RobotClient::MoveC(p::MoveCRequest request)
 
 Status RobotClient::AcquireControl()
 {
-  return Execute(&Stub::AcquireApiControl, {}, CallDeadline(io_timeout_ms_));
+  return AcquireControl(CallDeadline(io_timeout_ms_));
+}
+
+Status RobotClient::AcquireControl(Deadline deadline)
+{
+  return Execute(&Stub::AcquireApiControl, {}, std::min(deadline, options_.deadline));
 }
 
 Status RobotClient::ReleaseControl()
 {
-  return Execute(&Stub::ReleaseApiControl, {}, CallDeadline(io_timeout_ms_),
+  return ReleaseControl(CallDeadline(io_timeout_ms_));
+}
+
+Status RobotClient::ReleaseControl(Deadline deadline)
+{
+  return Execute(&Stub::ReleaseApiControl, {}, std::min(deadline, options_.deadline),
                  CommandKind::kStopOrRelease);
 }
 
 Status RobotClient::PowerOn()
 {
-  return Execute(&Stub::PowerOn, {}, CallDeadline(io_timeout_ms_));
+  return PowerOn(CallDeadline(io_timeout_ms_));
+}
+
+Status RobotClient::PowerOn(Deadline deadline)
+{
+  return Execute(&Stub::PowerOn, {}, std::min(deadline, options_.deadline));
 }
 
 void RobotClient::CloseExecution()
@@ -700,6 +715,8 @@ StatusOr<p::AlarmList> RobotClient::ReadAlarms()
 {
   p::GetStateRequest request;
   request.set_robot_id(robot_id_);
-  return Call(&Stub::ReadAlarms, request, CallDeadline(io_timeout_ms_));
+  // EFORT may need to download the controller log to resolve alarm details.
+  return Call(&Stub::ReadAlarms, request,
+              CallDeadline(std::max(move_timeout_ms_, io_timeout_ms_)));
 }
 }  // namespace robot_client

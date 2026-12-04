@@ -8,9 +8,10 @@
 namespace robot {
 namespace {
 
-Status ConfigError(const std::string& message) {
+Status ConfigError(const std::string& message,
+                   SourceLocation location = SourceLocation::Current()) {
   return Status(StatusCode::kInvalidArgument,
-                "gRPC configuration: " + message);
+                "gRPC configuration: " + message, 0, location);
 }
 
 bool IsLoopbackListenAddress(const std::string& address) {

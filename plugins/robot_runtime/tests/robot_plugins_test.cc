@@ -62,6 +62,8 @@ void CheckGrpcOptions(graph::NodeRegistry& registry,
       {{"lease_ttl_ms", 299}},
       {{"lease_renew_ms", 0}},
       {{"lease_ttl_ms", 300}, {"lease_renew_ms", 101}},
+      {{"move_timeout_ms", 0}},
+      {{"move_timeout_ms", 3600001}},
       {{"robot_id", ""}},
       {{"unknown", 1}},
   };
@@ -79,7 +81,8 @@ void CheckGrpcOptions(graph::NodeRegistry& registry,
   graph::NodeContext context;
   auto valid = ConfigureNode(registry, endpoint, robot_id, "read_state",
                              {{"samples", 1}}, 1000,
-                             {{"lease_ttl_ms", 300}, {"lease_renew_ms", 100}});
+                             {{"lease_ttl_ms", 300}, {"lease_renew_ms", 100},
+                              {"move_timeout_ms", 3600000}});
   Check(valid->Prepare(context));
 }
 

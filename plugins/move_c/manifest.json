@@ -15,11 +15,12 @@
             },
             "minItems": 6,
             "maxItems": 6,
-            "description": "[x,y,z,rx,ry,rz]; position mm, controller Euler angles degrees"
+            "description": "工件坐标系中的目标位姿，依次填写 X、Y、Z（毫米）和控制器欧拉角 A、B、C（度）。与 target_from_input 二选一。"
           },
           "target_from_input": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "输入载荷对象中存放目标位姿数组的顶层字段名。六项顺序、坐标系和单位同 target，与配置项 target 二选一。"
           },
           "profile": {
             "type": "object",
@@ -27,28 +28,32 @@
               "speed_mm_per_second": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 10000
+                "maximum": 10000,
+                "description": "本次笛卡尔运动的线速度，单位为毫米/秒。"
               },
               "blend_mm": {
                 "type": "number",
                 "enum": [
                   0
                 ],
-                "description": "Discrete moves stop at the target; continuous blending requires a trajectory API."
+                "description": "笛卡尔运动过渡距离，单位为毫米。默认值和唯一允许值均为 0，表示在目标点停稳。"
               }
             },
             "required": [
               "speed_mm_per_second"
             ],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "本次运动的速度和过渡参数。速度受服务端配置的工位上限约束。"
           },
           "tool": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "控制器中的工具坐标系名称，默认为 tool0。"
           },
           "work_object": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "控制器中的工件坐标系名称，默认为 wobj0。"
           },
           "via": {
             "type": "array",
@@ -56,56 +61,62 @@
               "type": "number"
             },
             "minItems": 6,
-            "maxItems": 6
+            "maxItems": 6,
+            "description": "圆弧途经点，始终由配置提供，与终点共用工具和工件坐标系。依次填写 X、Y、Z（毫米）和 A、B、C（度）。"
           },
           "resource": {
             "type": "string",
             "minLength": 1,
             "default": "robot",
-            "description": "Shared robot resource name"
+            "description": "共享机器人资源名，默认为 robot。同一进程内，资源名和 gRPC 地址相同的节点复用会话。"
           },
           "grpc": {
             "type": "object",
             "properties": {
               "endpoint": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "robot-manager 的 gRPC 服务地址，例如 127.0.0.1:50061。"
               },
               "robot_id": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Server robot ID; defaults to the resource name"
+                "description": "服务端配置的 robot.id，省略时使用 resource 的值。"
               },
               "lease_ttl_ms": {
                 "type": "integer",
                 "minimum": 300,
                 "maximum": 60000,
-                "default": 3000
+                "default": 3000,
+                "description": "客户端用于校验续租间隔的租约时长，默认 3000 毫秒。实际有效期由服务端 control_lease.ttl_ms 决定。"
               },
               "lease_renew_ms": {
                 "type": "integer",
                 "minimum": 10,
                 "maximum": 20000,
                 "default": 1000,
-                "description": "Must not exceed one third of lease_ttl_ms"
+                "description": "客户端续租间隔，默认 1000 毫秒，最多为 lease_ttl_ms 的三分之一。实际续租时还会按服务端返回的剩余有效期缩短间隔。"
               },
               "move_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 30000,
-                "default": 30000
+                "maximum": 3600000,
+                "default": 30000,
+                "description": "会话上电准备、单次运动或程序执行的时限，默认 30000 毫秒。剩余时间随命令提交到服务端，到期仍未确认完成的活动运动会触发停止。程序的加载和执行共用一次时限。"
               },
               "io_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 5000,
-                "default": 1000
+                "default": 1000,
+                "description": "单次状态或 I/O 查询、数字输出写入和短控制命令的时限，默认 1000 毫秒。执行期间还受 Graph 截止时间约束。"
               }
             },
             "required": [
               "endpoint"
             ],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "连接 robot-manager 的 gRPC 地址、机器人标识、租约和调用超时设置。"
           }
         },
         "required": [
@@ -128,7 +139,7 @@
         ]
       },
       "execution": "task_once",
-      "description": "One activation per pipeline run; use after for completion dependencies"
+      "description": "令工具中心点经指定途经点沿圆弧移动到终点。每次工作流运行只激活一次。"
     }
   ]
 }

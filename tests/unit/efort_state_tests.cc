@@ -4,11 +4,14 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "EfortSdk.h"
 #include "efort_driver.h"
+#include "efort_error_mapper.h"
 #include "robot/control/command_executor.h"
 
 // 测试替身拦截所用的 SDK 调用并模拟状态变化，同时链接真实 SDK 核对 ABI。
@@ -22,16 +25,23 @@ std::atomic<bool> moving{false};
 std::atomic<bool> sdk_point_moving{false};
 std::atomic<double> joint_angle{0.0};
 std::atomic<unsigned int> point_holds{0};
+std::atomic<unsigned int> point_clears{0};
 int releases = 0;
 int automatic_power_ons = 0;
 int automatic_power_offs = 0;
 int manual_power_offs = 0;
+bool servo_on = true;
+int servo_status_result = ERROR_OK;
+int power_on_result = ERROR_OK;
+std::vector<unsigned int> active_alarm_codes;
+int alarm_list_result = ERROR_OK;
+int alarm_data_result = ERROR_OK;
+int alarm_data_calls = 0;
 unsigned int speed_ratio = 0;
 std::atomic<bool> block_next_speed{false};
 std::promise<void> speed_entered;
 std::promise<void> release_speed;
 std::atomic<int> jog_calls{0};
-int stop_state_queries = 0;
 int stopped_programs = 0;
 int key_mode_result = ERROR_OK;
 RoboxKeyMode key_mode = ROBOX_MODE_AUTO;
@@ -101,7 +111,10 @@ int GetCurrentKeyMode(RoboxKeyMode& result, unsigned int id) {
 int PowerOn(unsigned int id) {
   CheckDevice(id);
   ++automatic_power_ons;
-  return ERROR_OK;
+  if (power_on_result == ERROR_OK) {
+    servo_on = true;
+  }
+  return power_on_result;
 }
 
 int PowerOff(unsigned int id) {
@@ -138,18 +151,40 @@ int Jog1Plus(bool, unsigned int id) {
   return ERROR_OK;
 }
 
-int GetRobotStatusData(RunInfo& info, unsigned int id) {
+int GetRobotStatusData(RunInfo&, unsigned int id) {
   CheckDevice(id);
-  info.keyMode = key_mode;
-  info.velocity = speed_ratio;
-  info.programStatus = program_state.load();
+  // 现场 ER7-900 的汇总请求返回 10001，独立状态接口仍可用。
+  return ERROR_THIRD_OPERATION_FAILED;
+}
+
+int GetCurrentSpeedRatio(unsigned int& value, unsigned int id) {
+  CheckDevice(id);
+  value = speed_ratio;
+  return ERROR_OK;
+}
+
+int GetCurrentSpeed(SpeedPc& pc, SpeedPj&, unsigned int id) {
+  CheckDevice(id);
+  pc.abst.speed = 12.5;
+  return ERROR_OK;
+}
+
+int GetCurrentToolName(std::string& value, unsigned int id) {
+  CheckDevice(id);
+  value = "welding-tool";
+  return ERROR_OK;
+}
+
+int GetCurrentUframeName(std::string& value, unsigned int id) {
+  CheckDevice(id);
+  value = "fixture";
   return ERROR_OK;
 }
 
 int GetCurrentServoStatus(bool& value, unsigned int id) {
   CheckDevice(id);
-  value = true;
-  return ERROR_OK;
+  value = servo_on;
+  return servo_status_result;
 }
 
 int GetCurrentEmgStatus(bool& value, unsigned int id) {
@@ -164,6 +199,20 @@ int GetCurrentAlarmStatus(bool& value, unsigned int id) {
   return ERROR_OK;
 }
 
+int GetAlarmList(std::vector<unsigned int>& codes, unsigned int id) {
+  CheckDevice(id);
+  codes = active_alarm_codes;
+  return alarm_list_result;
+}
+
+int GetAlarmData(AlarmMode mode, std::vector<AlarmData>& data, unsigned int id) {
+  CheckDevice(id);
+  Expect(mode == ALA_CURRENT, "alarm query requested the wrong mode");
+  ++alarm_data_calls;
+  data = {{1234, ALA_WARNING, "2026-12-02 15:37:44", "example alarm"}};
+  return alarm_data_result;
+}
+
 int GetMoveState2(bool& value, unsigned int id) {
   CheckDevice(id);
   value = moving;
@@ -172,7 +221,6 @@ int GetMoveState2(bool& value, unsigned int id) {
 
 int GetCurrentProStatus(RoboxProgramState& value, unsigned int id) {
   CheckDevice(id);
-  ++stop_state_queries;
   value = program_state.load();
   return ERROR_OK;
 }
@@ -198,6 +246,7 @@ int MOVEHOLD(unsigned int id) {
 
 int MOVECLEAR(unsigned int id) {
   CheckDevice(id);
+  ++point_clears;
   return ERROR_OK;
 }
 
@@ -247,6 +296,38 @@ int LoadWithStartPro(std::string name, unsigned int id) {
 }  // namespace RobotAPI
 
 namespace {
+
+void CheckCurrentAlarms(robot::EfortDriver& driver) {
+  auto alarms = driver.ReadAlarms();
+  Expect(alarms.ok() && alarms.value().empty() && alarm_data_calls == 0,
+         "empty alarm list must skip downloading the alarm log");
+
+  alarm_list_result = ERROR_CONNECTION_BROKEN;
+  alarms = driver.ReadAlarms();
+  Expect(!alarms.ok() && alarms.status().vendor_code() == ERROR_CONNECTION_BROKEN &&
+             alarms.status().message().find("GetAlarmList") != std::string::npos &&
+             alarm_data_calls == 0,
+         "failed alarm list read must propagate without downloading the log");
+
+  alarm_list_result = ERROR_OK;
+  active_alarm_codes = {1234};
+  alarms = driver.ReadAlarms();
+  Expect(alarms.ok() && alarms.value().size() == 1 && alarm_data_calls == 1,
+         "active alarm must fetch current alarm details");
+  const auto& alarm = alarms.value().front();
+  Expect(alarm.code == 1234 && alarm.severity == ALA_WARNING &&
+             alarm.occurred_at == "2026-12-02 15:37:44" && alarm.message == "example alarm",
+         "current alarm must preserve all fields from the SDK");
+
+  alarm_data_result = ERROR_THIRD_SAVE_FILE_FAILED;
+  alarms = driver.ReadAlarms();
+  Expect(!alarms.ok() && alarms.status().vendor_code() == ERROR_THIRD_SAVE_FILE_FAILED &&
+             alarms.status().message().find("GetAlarmData") != std::string::npos &&
+             alarm_data_calls == 2,
+         "failed alarm detail read must return its own SDK error");
+  alarm_data_result = ERROR_OK;
+  active_alarm_codes.clear();
+}
 
 template <typename Predicate>
 void WaitFor(Predicate condition, const char* message) {
@@ -432,6 +513,15 @@ void CheckProgramResults(const robot::ConnectionOptions& connection) {
 }  // namespace
 
 int main() {
+  const int call_line = __LINE__ + 1;
+  const auto failure = robot::MapEfortError(ERROR_CONNECT_FAILED, "ConnectRobot");
+  std::ostringstream diagnostic;
+  diagnostic << failure;
+  Expect(failure.message() == "ConnectRobot: connection failed" &&
+             diagnostic.str() == failure.message() + " [" + __FILE__ + ":" +
+                                     std::to_string(call_line) + "]",
+         "connection diagnostic must include the caller's file and line");
+
   robot::EfortDriver driver;
   auto state = driver.ReadState();
   Expect(state.ok() && !state.value().connected, "expected disconnected snapshot");
@@ -447,10 +537,25 @@ int main() {
          "model mismatch must disconnect without changing API control");
   options.expected_model = "ER7-900";
   Expect(driver.Connect(options).ok(), "connect failed");
+  CheckCurrentAlarms(driver);
   moving = true;
+  speed_ratio = 15;
+  program_state = RPL_PAUSE;
   state = driver.ReadState();
   Expect(state.ok() && state.value().moving && !state.value().api_control,
          "all-mode motion and local control ownership must be reflected in snapshot");
+  Expect(state.value().controller_mode == robot::ControllerMode::kAutomatic &&
+             state.value().speed_ratio == 15 && state.value().tcp_speed_mm_per_second == 12.5 &&
+             state.value().paused && state.value().active_tool == "welding-tool" &&
+             state.value().active_work_object == "fixture",
+         "initial snapshot must read live fields when GetRobotStatusData is unavailable");
+  key_mode_result = ERROR_CONNECTION_BROKEN;
+  state = driver.ReadState();
+  Expect(!state.ok() && state.status().vendor_code() == ERROR_CONNECTION_BROKEN &&
+             state.status().message().find("GetCurrentKeyMode") != std::string::npos,
+         "failed key-mode query must return its own error instead of a partial snapshot");
+  key_mode_result = ERROR_OK;
+  program_state = RPL_INIT;
   Expect(!driver.PowerOn().ok(), "external API enable must not grant local control");
   Expect(driver.Disconnect().ok() && releases == 0 && api_enabled,
          "read-only disconnect changed controller API control");
@@ -475,7 +580,21 @@ int main() {
   key_mode_result = ERROR_OK;
   key_mode = ROBOX_MODE_AUTO;
   Expect(driver.SetGlobalSpeed(21).ok() && speed_ratio == 21, "automatic speed range");
-  Expect(driver.PowerOn().ok() && automatic_power_ons == 1, "automatic power-on");
+  Expect(driver.PowerOn().ok() && automatic_power_ons == 0,
+         "power-on must skip the SDK write when the servo is already on");
+  servo_on = false;
+  servo_status_result = ERROR_CONNECTION_BROKEN;
+  Expect(driver.PowerOn().vendor_code() == ERROR_CONNECTION_BROKEN && automatic_power_ons == 0,
+         "failed servo query must propagate without writing power-on");
+  servo_status_result = ERROR_OK;
+  power_on_result = ERROR_SET_PARA_FAILED;
+  Expect(driver.PowerOn().vendor_code() == ERROR_SET_PARA_FAILED && automatic_power_ons == 1,
+         "power-on write failure must preserve the vendor code");
+  power_on_result = ERROR_OK;
+  Expect(driver.PowerOn().ok() && automatic_power_ons == 2 && servo_on,
+         "power-on from the off state must issue one SDK write");
+  Expect(driver.PowerOn().ok() && automatic_power_ons == 2,
+         "a second power-on must observe the new servo state and skip the write");
   Expect(driver.PowerOff().ok() && automatic_power_offs == 1, "automatic power-off");
 
   Expect(!driver.StartProgram().ok(), "a program was started before load");
@@ -507,11 +626,12 @@ int main() {
   moving = true;
   api_enabled = true;
   robot::CommandExecutor observer(std::make_unique<robot::EfortDriver>(), {});
-  const int initial_stop_queries = stop_state_queries;
+  const auto initial_holds = point_holds.load();
+  const auto initial_clears = point_clears.load();
   Expect(observer.Start(options).ok() && observer.GetState().program_running,
          "failed to observe externally running program");
   observer.Shutdown();
-  Expect(stop_state_queries == initial_stop_queries && stopped_programs == 0 &&
+  Expect(point_holds == initial_holds && point_clears == initial_clears && stopped_programs == 0 &&
              releases == 2 && api_enabled,
          "shutting down an observer must not stop the external program or release control");
   moving = false;

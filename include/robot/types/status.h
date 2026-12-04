@@ -6,6 +6,8 @@
 #include <string>
 #include <utility>
 
+#include "robot/types/source_location.h"
+
 namespace robot {
 
 enum class StatusCode {
@@ -25,8 +27,12 @@ enum class StatusCode {
 class Status {
  public:
   Status() = default;
-  Status(StatusCode code, std::string message, int vendor_code = 0)
-      : code_(code), message_(std::move(message)), vendor_code_(vendor_code) {}
+  Status(StatusCode code, std::string message, int vendor_code = 0,
+         SourceLocation location = SourceLocation::Current())
+      : code_(code),
+        message_(std::move(message)),
+        vendor_code_(vendor_code),
+        location_(location) {}
 
   static Status Ok() { return Status(); }
 
@@ -35,10 +41,17 @@ class Status {
   const std::string& message() const { return message_; }
   int vendor_code() const { return vendor_code_; }
 
+  friend std::ostream& operator<<(std::ostream& out, const Status& status) {
+    out << status.message_;
+    if (!status.ok()) out << ' ' << status.location_;
+    return out;
+  }
+
  private:
   StatusCode code_ = StatusCode::kOk;
   std::string message_;
   int vendor_code_ = 0;
+  SourceLocation location_;
 };
 
 template <typename T>

@@ -73,7 +73,8 @@ std::string ErrorMessage(int vendor_code) {
 
 }  // namespace
 
-Status MapEfortError(int vendor_code, const std::string& operation) {
+Status MapEfortError(int vendor_code, const std::string& operation,
+                     SourceLocation location) {
   if (vendor_code == ERROR_OK) {
     return Status::Ok();
   }
@@ -131,7 +132,7 @@ Status MapEfortError(int vendor_code, const std::string& operation) {
 
   // 上层按统一状态码处理，现场诊断可用调用名和原始 SDK 错误码核对厂商手册。
   return Status(code, operation + ": " + ErrorMessage(vendor_code),
-                vendor_code);
+                vendor_code, location);
 }
 
 }  // namespace robot

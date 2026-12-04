@@ -113,8 +113,22 @@ void TestYamlConfiguration() {
   Expect(config.value().connection.address == "192.168.1.12" &&
              config.value().connection.expected_axis_count == 6,
          "ER7-900 profile should select the EC2-C factory LAN address");
-  Expect(!config.value().safety_policy.motion_enabled,
-         "YAML example should keep motion disabled");
+  Expect(config.value().safety_policy.motion_enabled,
+         "ER7-900 configuration should enable motion");
+  const std::array<robot::JointLimit, 6> travel = {{
+      {-170, 170}, {-135, 100}, {-75, 200},
+      {-190, 190}, {-120, 120}, {-360, 360},
+  }};
+  const auto& limits = config.value().safety_policy.joint_limits;
+  Expect(limits.size() == travel.size(), "ER7-900 profile should load six joint ranges");
+  if (limits.size() == travel.size()) {
+    for (std::size_t i = 0; i < travel.size(); ++i) {
+      Expect(limits[i].minimum_deg == travel[i].minimum_deg &&
+                 limits[i].maximum_deg == travel[i].maximum_deg,
+             "ER7-900 profile should load the published J" +
+                 std::to_string(i + 1) + " travel");
+    }
+  }
   Expect(config.value().safety_policy.maximum_manual_speed_percent == 20,
          "EFORT low-speed mode override should be capped at 20 percent");
   const auto mock =
@@ -126,10 +140,16 @@ void TestYamlConfiguration() {
 void TestEfortProfileLimits() {
   std::ifstream input("config/robots/er7_900.yaml");
   const std::string profile((std::istreambuf_iterator<char>(input)), {});
-  const std::string heading = "\nlimits:\n";
+  const std::string heading = "  joint_limits_deg:\n";
   const auto section = profile.find(heading);
-  Expect(section != std::string::npos, "ER7-900 profile needs a limits section");
+  Expect(section != std::string::npos, "ER7-900 profile needs a joint limits list");
   if (section == std::string::npos) return;
+  const std::string list_item = "    - ";
+  auto after_limits = section + heading.size();
+  while (profile.compare(after_limits, list_item.size(), list_item) == 0) {
+    const auto newline = profile.find('\n', after_limits);
+    after_limits = newline == std::string::npos ? profile.size() : newline + 1;
+  }
   char path[] = "/tmp/robot-er7-config-XXXXXX";
   const int fd = mkstemp(path);
   Expect(fd >= 0, "temporary profile should be writable");
@@ -137,7 +157,7 @@ void TestEfortProfileLimits() {
   close(fd);
   const auto load = [&](const std::string& settings) {
     std::string yaml = profile;
-    yaml.insert(section + heading.size(), settings);
+    yaml.replace(section, after_limits - section, settings);
     std::ofstream output(path);
     output << yaml;
     output.close();
@@ -148,7 +168,8 @@ void TestEfortProfileLimits() {
       "    - -170:170\n    - -135:100\n    - -75:200\n";
   const std::string last_three =
       "    - -190:190\n    - -120:120\n    - -360:360\n";
-  Expect(load(joint_limits + first_three + last_three),
+  const std::string published_limits = joint_limits + first_three + last_three;
+  Expect(load(published_limits),
          "limits exactly at the published six-axis travel should load");
   Expect(load(joint_limits + "    - -10:10\n    - -20:5\n    - 0:100\n" +
               last_three),
@@ -159,8 +180,8 @@ void TestEfortProfileLimits() {
   Expect(!load(joint_limits + "    - -170:170\n    - -135:100\n    - -200:75\n" +
                last_three),
          "swapping J3 travel directions must fail configuration");
-  Expect(load("  writable_digital_outputs: [0, 175]\n") &&
-             !load("  writable_digital_outputs: [176]\n"),
+  Expect(load(published_limits + "  writable_digital_outputs: [0, 175]\n") &&
+             !load(published_limits + "  writable_digital_outputs: [176]\n"),
          "EFORT digital output indexes should be in [0, 175]");
   std::remove(path);
 }
@@ -246,6 +267,30 @@ void TestCommandGuard() {
   request.payload = linear;
   Expect(guard.Validate(request, snapshot, true, false).ok(),
          "MoveL inside the verified workspace should pass");
+
+  auto policy = TestSafetyPolicy();
+  policy.motion_enabled = false;
+  const auto disabled =
+      robot::CommandGuard(policy).Validate(request, snapshot, true, false);
+  Expect(disabled.code() == robot::StatusCode::kFailedPrecondition &&
+             disabled.message().find("limits.motion_enabled") != std::string::npos,
+         "MoveL with six verified ranges should identify the disabled motion switch");
+  policy.motion_enabled = true;
+  policy.joint_limits_verified = false;
+  const auto unverified =
+      robot::CommandGuard(policy).Validate(request, snapshot, true, false);
+  Expect(unverified.code() == robot::StatusCode::kFailedPrecondition &&
+             unverified.message().find("limits.joint_limits_deg") != std::string::npos,
+         "MoveL with unverified ranges should identify the joint limit setting");
+
+  snapshot.axis_count = 7;
+  const auto mismatch = guard.Validate(request, snapshot, true, false);
+  Expect(mismatch.code() == robot::StatusCode::kFailedPrecondition &&
+             (mismatch.message().find("limits.joint_limits_deg") != std::string::npos ||
+              mismatch.message().find("controller axis count") != std::string::npos),
+         "MoveL should identify the mismatch between joint ranges and controller axis count");
+  snapshot.axis_count = 6;
+
   std::get<robot::MoveLPayload>(request.payload).target.pose.x_mm = 20000.0;
   Expect(!guard.Validate(request, snapshot, true, false).ok(),
          "MoveL outside the verified workspace should be rejected");
@@ -270,13 +315,6 @@ void TestCommandGuard() {
   request.payload = circular;
   Expect(!guard.Validate(request, snapshot, true, false).ok(),
          "MoveC should reject an invalid end-point turn");
-
-  snapshot.axis_count = 7;
-  request.type = robot::CommandType::kMoveL;
-  request.payload = robot::MoveLPayload{};
-  Expect(!guard.Validate(request, snapshot, true, false).ok(),
-         "motion should require limits for every axis reported by the controller");
-  snapshot.axis_count = 6;
 
   request.type = robot::CommandType::kSetGlobalSpeed;
   request.payload = robot::SpeedPayload{51};

@@ -1,67 +1,112 @@
-# 复制为站点配置，核对控制柜实际地址、现场软限位和工装后再启用运动。
+# 当前 ER7-900 联调配置已启用运动，使用前核对控制柜地址、现场软限位和工装。
 # 运行控制器程序有独立的开关和白名单，单点移动测试可以一直关闭它。
 
+# 配置格式版本，加载器当前支持整数 1。
 schema_version: 1
 
+# 服务实例、状态采样及命令队列设置。
 service:
+  # robot-manager 的实例标识，启动日志用它区分不同工位的服务进程。
   instance_id: er7-900-01-edge
+  # 两次状态轮询之间的等待时间（毫秒，至少 1），一次 SDK 读取耗时另计。
   state_poll_ms: 50
+  # 距离上次成功取得快照的过期阈值（毫秒），须大于或等于 state_poll_ms。
+  # 达到阈值时，依赖新鲜状态的命令会被拦截。
   state_stale_after_ms: 500
+  # 等待执行的命令数量上限（条）。队列已满会拒绝新的普通命令。
   command_queue_capacity: 16
+  # 内存中的命令记录上限（条），须大于队列容量。记录用于查询结果和识别重复提交，
+  # 容量不足时优先清理最早结束的记录。
   command_history_capacity: 4096
 
+# 当前服务连接的机器人及其驱动参数。
 robot:
+  # 机器人标识。gRPC 客户端请求中的 robot_id 应与此处一致。
   id: er7-900-01
+  # 驱动名称。efort 使用 EFORT SDK 连接真机，要求构建时已启用该适配器。
   driver: efort
-  # EC2-C 外部通信口 ETH3B（LAN）出厂地址。现场改过 IP 时填写控制柜的实际值。
+  # SDK 连接目标，填写 EC2-C 控制柜外部通信口 ETH3B（LAN）的 IPv4 地址。
+  # 192.168.1.12 是出厂值，现场改过 IP 时填写该网口的实际地址。
   address: 192.168.1.12
+  # 预期机器人型号。连接后驱动会与控制柜报告的型号核对，不匹配时退出。
   model: ER7-900
+  # 主关节轴数（轴），ER7-900 为 6，下方关节限位表须包含 J1～J6 六组范围。
   axis_count: 6
+  # true 表示在 SDK 建立连接时校验 SDK 与控制器的版本兼容性。
   verify_sdk_version: true
+  # EFORT SDK 的调试输出开关。排查 SDK 通信问题时可设为 true，连接时生效。
   sdk_debug_logging: false
 
+# 控制租约决定哪个客户端可以提交受保护的命令。
 control_lease:
+  # 每次取得或续租后的有效时长（毫秒，正整数）。客户端须在到期前续租。
   ttl_ms: 3000
+  # 点动启动或刷新后允许的最长心跳间隔（毫秒），须大于或等于 state_poll_ms。
+  # 点动中逾期未刷新时，服务请求受控停止。
   jog_heartbeat_timeout_ms: 300
 
+# 服务在接受运动、控制器程序和数字输出请求时使用的工位限制。
 limits:
-  motion_enabled: false
+  # 运动许可开关。false 禁止启动点动、点位运动和控制器程序，仍可读取状态。
+  # 设为 true 时须提供六轴限位，执行 MoveL/MoveC 还须配置下方工作空间。
+  motion_enabled: true
+  # 加载和运行控制器程序的独立开关。设为 true 时 approved_programs 须非空。
+  # 启动程序还要求已开启运动许可，且程序已由本服务加载。
   program_execution_enabled: false
+  # MoveJ 请求速度和设置全局速度倍率时使用的工位上限（%，整数 1～100）。
+  # 手动低速 T1 模式下的全局倍率还受控制器的 20% 上限约束。
   maximum_joint_speed_percent: 20
-  maximum_linear_speed_mm_per_second: 500
-  # joint_limits_deg 按 J1～J6 顺序填写六组现场确认的 min:max，单位为度。
-  # 机械手册表 2-2 给出的最大行程如下，工位软限位可以更窄。
-  # J1 -170:170, J2 -135:100, J3 -75:200, J4 -190:190, J5 -120:120, J6 -360:360.
-  # 填入现场数值后取消下面七行的注释：
-  # joint_limits_deg:
-  #   - "<J1最小值>:<J1最大值>"
-  #   - "<J2最小值>:<J2最大值>"
-  #   - "<J3最小值>:<J3最大值>"
-  #   - "<J4最小值>:<J4最大值>"
-  #   - "<J5最小值>:<J5最大值>"
-  #   - "<J6最小值>:<J6最大值>"
-  # 标准 EC2-C 有 16 路用户 DI、16 路用户 DO，可扩展。仅放行已核对接线和映射的输出。
+  # MoveL/MoveC 请求的 TCP 平移速度上限（毫米/秒，正整数）。
+  maximum_linear_speed_mm_per_second: 50
+  # 《ER7-900 工业机器人机械使用维护手册》V1.8.4，第 2.6 节表 2-2（第 11–12 页）。
+  # 按 J1～J6 顺序，以各轴最大动作范围预填“最小角度:最大角度”（度，含两端）。
+  # MoveJ 的各轴绝对目标角须落在对应范围内。执行运动前，在此配置中
+  # 逐轴核对控制柜软限位与现场批准的行程，按两者中更严格的边界填写。
+  joint_limits_deg:
+    - "-170:170"  # J1
+    - "-135:100"  # J2
+    - "-75:200"   # J3
+    - "-190:190"  # J4
+    - "-120:120"  # J5
+    - "-360:360"  # J6
+  # 可写数字输出（DO）的通道编号列表，省略时所有 DO 写入均被拒绝。
+  # EFORT 服务通道编号为 0～175。标准 EC2-C 有 16 路用户 DI、16 路用户 DO，可扩展。
+  # 例如，下方列表只填 0 即仅放行服务通道 0。按实际接线与映射核对通道后再启用相应条目。
   # writable_digital_outputs:
   #   - 0
-  # 开启程序执行前需在此列出经批准的控制器程序文件名。
+  # 获准加载的控制器程序文件名列表，按名称精确匹配。
+  # 例如，启用下列两行后，approved-program.xpl 可在程序执行开关打开时加载。
   # approved_programs:
   #   - approved-program.xpl
-  # MoveL/MoveC 使用下列工件坐标系下实测的工作空间边界，单位为 mm。
-  # 911 mm 是机械臂的最大工作半径，无法据此确定工装周围的可用空间。
-  # cartesian_workspace:
-  #   frame: wobj0
-  #   x_mm: <xmin>:<xmax>
-  #   y_mm: <ymin>:<ymax>
-  #   z_mm: <zmin>:<zmax>
+  # 手册图 2-5（第 13 页）标出相对 J1 回转中心的俯视外弧 R910.4 mm。
+  # 下面是围绕 wobj0 目标 (684.74, -106, 438) mm 选取的 10 mm 边长示例。
+  # 真机使用前，以实际 TCP 和工装在 wobj0 中核准的范围替换示例值，并核对整段路径。
+  cartesian_workspace:
+    # 工作空间所属的工件坐标系名称，须与 MoveL/MoveC 请求的工件坐标系一致。
+    frame: wobj0
+    # X 轴“最小值:最大值”（毫米，含两端）。三轴须与 frame 一起填写。
+    # MoveL 检查目标点，MoveC 检查经由点和终点。
+    x_mm: "680:690"
+    # 同一工件坐标系中的 Y 轴范围（毫米，含两端）。
+    y_mm: "-110:-100"
+    # 同一工件坐标系中的 Z 轴范围（毫米，含两端）。
+    z_mm: "435:445"
 
+# 对外服务的传输配置。下列参数由启用 gRPC 的 robot-manager 加载。
 transport:
+  # gRPC 服务端的监听地址、传输加密和客户端身份验证设置。
   grpc:
+    # robot-manager 监听的本机地址和 TCP 端口，此示例只接受本机客户端连接。
     listen: 127.0.0.1:50051
-    # 本机联调可在回环地址使用明文连接。
+    # true 允许在回环地址使用明文连接。false 启用双向 TLS，须填写下列四项。
     allow_insecure_loopback: true
-    # 部署到生产网络时关闭明文连接并配置双向 TLS。
+    # 用于验证客户端证书的受信任 CA 证书文件路径（PEM 格式）。
     # client_ca_file: /etc/robot-manager/pki/clients-ca.pem
+    # 服务端向客户端出示的证书链文件路径（PEM 格式）。
     # server_certificate_chain_file: /etc/robot-manager/pki/server.pem
+    # 与服务端证书配对的私钥文件路径（PEM 格式）。
     # server_private_key_file: /etc/robot-manager/pki/server-key.pem
+    # 允许访问服务的客户端证书通用名（CN）列表，双向 TLS 模式下至少填一个。
+    # 例如，只填 robot-hmi 时，客户端证书通过验证后，其身份还须匹配这个名称。
     # allowed_client_common_names:
     #   - robot-hmi

@@ -21,8 +21,11 @@ public:
   Status MoveL(robot::v1::MoveLRequest request);
   Status MoveC(robot::v1::MoveCRequest request);
   Status AcquireControl();
+  Status AcquireControl(Deadline deadline);
   Status ReleaseControl();
+  Status ReleaseControl(Deadline deadline);
   Status PowerOn();
+  Status PowerOn(Deadline deadline);
   void CloseExecution();
   void InvalidateExecution();
   Status Hold();

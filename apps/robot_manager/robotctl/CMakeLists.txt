@@ -1,7 +1,8 @@
 # robotctl is the companion gRPC client of the robot-manager daemon; it
 # speaks only the wire contract in api/ and never links the framework.
 add_executable(robotctl main.cc)
-target_include_directories(robotctl PRIVATE "${ROBOT_GENERATED_INCLUDE_DIR}")
+target_include_directories(robotctl PRIVATE
+  "${ROBOT_GENERATED_INCLUDE_DIR}" "${PROJECT_SOURCE_DIR}/include")
 if(ROBOT_ENABLE_GRPC)
   target_link_libraries(robotctl PRIVATE robot_proto)
   target_compile_definitions(robotctl PRIVATE ROBOT_HAS_GRPC=1)

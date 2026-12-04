@@ -11,59 +11,66 @@
           "channel": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 65535
+            "maximum": 65535,
+            "description": "数字输出通道号，从 0 起算。EFORT 驱动支持 0～175，通道还需列入服务端的写入白名单。"
           },
           "value": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "要写入的布尔电平，true 为高电平，false 为低电平。"
           },
           "resource": {
             "type": "string",
             "minLength": 1,
             "default": "robot",
-            "description": "Shared robot resource name"
+            "description": "共享机器人资源名，默认为 robot。同一进程内，资源名和 gRPC 地址相同的节点复用会话。"
           },
           "grpc": {
             "type": "object",
             "properties": {
               "endpoint": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "robot-manager 的 gRPC 服务地址，例如 127.0.0.1:50061。"
               },
               "robot_id": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Server robot ID; defaults to the resource name"
+                "description": "服务端配置的 robot.id，省略时使用 resource 的值。"
               },
               "lease_ttl_ms": {
                 "type": "integer",
                 "minimum": 300,
                 "maximum": 60000,
-                "default": 3000
+                "default": 3000,
+                "description": "客户端用于校验续租间隔的租约时长，默认 3000 毫秒。实际有效期由服务端 control_lease.ttl_ms 决定。"
               },
               "lease_renew_ms": {
                 "type": "integer",
                 "minimum": 10,
                 "maximum": 20000,
                 "default": 1000,
-                "description": "Must not exceed one third of lease_ttl_ms"
+                "description": "客户端续租间隔，默认 1000 毫秒，最多为 lease_ttl_ms 的三分之一。实际续租时还会按服务端返回的剩余有效期缩短间隔。"
               },
               "move_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 30000,
-                "default": 30000
+                "maximum": 3600000,
+                "default": 30000,
+                "description": "会话上电准备、单次运动或程序执行的时限，默认 30000 毫秒。剩余时间随命令提交到服务端，到期仍未确认完成的活动运动会触发停止。程序的加载和执行共用一次时限。"
               },
               "io_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 5000,
-                "default": 1000
+                "default": 1000,
+                "description": "单次状态或 I/O 查询、数字输出写入和短控制命令的时限，默认 1000 毫秒。执行期间还受 Graph 截止时间约束。"
               }
             },
             "required": [
               "endpoint"
             ],
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "连接 robot-manager 的 gRPC 地址、机器人标识、租约和调用超时设置。"
           }
         },
         "required": [
@@ -74,7 +81,7 @@
         "additionalProperties": false
       },
       "execution": "task_once",
-      "description": "One activation per pipeline run; use after for completion dependencies"
+      "description": "写入指定数字输出，成功后转发输入。每次工作流运行只激活一次。"
     }
   ]
 }

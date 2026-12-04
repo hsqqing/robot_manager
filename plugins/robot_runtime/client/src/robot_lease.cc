@@ -19,10 +19,12 @@ RobotLease::~RobotLease()
   try {
     const auto status = Release();
     if (!status.IsOk())
-      std::fprintf(stderr, "robot lease cleanup: %s\n", status.Message().c_str());
+      std::fprintf(stderr, "robot lease cleanup: %s [%s:%d]\n",
+                   status.Message().c_str(), __FILE__, __LINE__);
   } catch (...) {
     // Release stops and joins renewal before making the release RPC.
-    std::fputs("robot lease cleanup threw during destruction\n", stderr);
+    std::fprintf(stderr, "robot lease cleanup threw during destruction [%s:%d]\n",
+                 __FILE__, __LINE__);
   }
 }
 

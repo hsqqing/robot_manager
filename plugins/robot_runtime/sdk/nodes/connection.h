@@ -35,7 +35,7 @@ struct RobotGrpcConfig
         throw std::invalid_argument("grpc.robot_id must not be empty");
     }
     if (grpc.count("move_timeout_ms"))
-      config.move_timeout_ms = Integer(grpc, "move_timeout_ms", 1, 30000);
+      config.move_timeout_ms = Integer(grpc, "move_timeout_ms", 1, 3600000);
     if (grpc.count("io_timeout_ms"))
       config.io_timeout_ms = Integer(grpc, "io_timeout_ms", 1, 5000);
     if (grpc.count("lease_ttl_ms"))

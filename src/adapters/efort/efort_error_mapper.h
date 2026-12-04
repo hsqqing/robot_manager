@@ -7,7 +7,8 @@
 
 namespace robot {
 
-Status MapEfortError(int vendor_code, const std::string& operation);
+Status MapEfortError(int vendor_code, const std::string& operation,
+                     SourceLocation location = SourceLocation::Current());
 
 }  // namespace robot
 

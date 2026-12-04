@@ -27,8 +27,10 @@
 namespace robot {
 namespace {
 
-Status ConfigError(const std::string& message) {
-  return Status(StatusCode::kInvalidArgument, "configuration: " + message);
+Status ConfigError(const std::string& message,
+                   SourceLocation location = SourceLocation::Current()) {
+  return Status(StatusCode::kInvalidArgument, "configuration: " + message, 0,
+                location);
 }
 
 Status ValidateEfortProfile(const ServiceConfig& config) {

@@ -23,11 +23,28 @@ bool IsValidPose(const CartesianPose& pose) {
          IsValidTurn(pose.joint_6_turn);
 }
 
-bool HasMotionLimits(const SafetyPolicy& policy, const RobotSnapshot& snapshot) {
+Status RequireMotionLimits(const SafetyPolicy& policy, const RobotSnapshot& snapshot) {
+  if (!policy.motion_enabled) {
+    return Status(StatusCode::kFailedPrecondition,
+                  "motion is disabled (limits.motion_enabled=false)");
+  }
+  if (!policy.joint_limits_verified) {
+    return Status(StatusCode::kFailedPrecondition,
+                  "limits.joint_limits_deg has not been verified");
+  }
   // 以控制器实报的轴数核对现场限位，防止部分轴漏配仍放行运动。
-  return policy.motion_enabled && policy.joint_limits_verified &&
-         snapshot.axis_count > 0 &&
-         policy.joint_limits.size() == snapshot.axis_count;
+  if (snapshot.axis_count == 0) {
+    return Status(StatusCode::kFailedPrecondition,
+                  "controller axis count is unavailable");
+  }
+  if (policy.joint_limits.size() != snapshot.axis_count) {
+    return Status(StatusCode::kFailedPrecondition,
+                  "limits.joint_limits_deg contains " +
+                      std::to_string(policy.joint_limits.size()) +
+                      " ranges but the controller reports " +
+                      std::to_string(snapshot.axis_count) + " axes");
+  }
+  return Status::Ok();
 }
 
 bool IsAllowedGlobalSpeed(unsigned int ratio, const SafetyPolicy& policy,
@@ -241,10 +258,13 @@ Status CommandGuard::Validate(const CommandRequest& request,
         return Status(StatusCode::kFailedPrecondition,
                       "cannot start jog during another motion");
       }
-      if (!HasMotionLimits(policy_, snapshot) || !snapshot.servo_on ||
-          snapshot.paused) {
+      const Status limits = RequireMotionLimits(policy_, snapshot);
+      if (!limits.ok()) {
+        return limits;
+      }
+      if (!snapshot.servo_on || snapshot.paused) {
         return Status(StatusCode::kFailedPrecondition,
-                      "jog motion is disabled or robot is not ready");
+                      "jog requires servo power and an unpaused robot");
       }
       if (!IsAllowedGlobalSpeed(snapshot.speed_ratio, policy_,
                                 snapshot.controller_mode)) {
@@ -308,9 +328,9 @@ Status CommandGuard::ValidateCommonMotion(
   if (!lease_status.ok()) {
     return lease_status;
   }
-  if (!HasMotionLimits(policy_, snapshot)) {
-    return Status(StatusCode::kFailedPrecondition,
-                  "motion requires verified limits for every controller axis");
+  const Status limits = RequireMotionLimits(policy_, snapshot);
+  if (!limits.ok()) {
+    return limits;
   }
   const bool motion_state_ok = required_state == RobotLifecycleState::kPaused
                                    ? snapshot.paused

@@ -4,11 +4,22 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 
 namespace robot_client {
 namespace {
+Status OpenStep(const char* step, Status result)
+{
+  if (result.IsOk())
+    return result;
+  const std::string prefix = std::string(step) + ": ";
+  if (result.Message().compare(0, prefix.size(), prefix) == 0)
+    return result;
+  return Status::Error(result.Code(), prefix + result.Message(), result.VendorCode());
+}
+
 Status WithCleanup(Status result, const Status& cleanup)
 {
   if (cleanup.IsOk())
@@ -55,7 +66,7 @@ RobotSession::RobotSession(RobotSessionConfig config)
       config_.robot_id.empty() ||
       config_.ttl_ms < 300 || config_.ttl_ms > 60000 ||
       config_.renew_ms < 10 || config_.renew_ms > config_.ttl_ms / 3 ||
-      config_.move_timeout_ms < 1 || config_.move_timeout_ms > 30000 ||
+      config_.move_timeout_ms < 1 || config_.move_timeout_ms > 3600000 ||
       config_.io_timeout_ms < 1 || config_.io_timeout_ms > 5000)
     throw std::invalid_argument("invalid robot session configuration");
 }
@@ -65,17 +76,19 @@ RobotSession::~RobotSession()
   try {
     const auto status = Close();
     if (!status.IsOk())
-      std::fprintf(stderr, "robot session cleanup: %s\n", status.Message().c_str());
+      std::fprintf(stderr, "robot session cleanup: %s [%s:%d]\n",
+                   status.Message().c_str(), __FILE__, __LINE__);
   } catch (...) {
     // RobotLease is destroyed before session_client_, so its destructor still
     // joins the renewal thread while the loss callback's target is alive.
-    std::fputs("robot session cleanup threw during destruction\n", stderr);
+    std::fprintf(stderr, "robot session cleanup threw during destruction [%s:%d]\n",
+                 __FILE__, __LINE__);
   }
 }
 
 Status RobotSession::Open()
 {
-  auto result = lease_.Acquire();
+  auto result = OpenStep("AcquireControlLease", lease_.Acquire());
   if (!result.IsOk())
     return result;
   {
@@ -92,21 +105,26 @@ Status RobotSession::Open()
                         std::chrono::milliseconds(config_.move_timeout_ms);
   client.SetDeadline(deadline);
   if (result.IsOk())
-    result = client.AcquireControl();
+    result = OpenStep("AcquireApiControl", client.AcquireControl(deadline));
   if (result.IsOk())
-    result = WaitForControlState(client, false, deadline);
+    result = OpenStep("wait for API control",
+                      WaitForControlState(client, false, deadline));
   if (result.IsOk())
-    result = client.PowerOn();
+    result = OpenStep("PowerOn", client.PowerOn(deadline));
   if (result.IsOk())
-    result = WaitForControlState(client, true, deadline);
+    result = OpenStep("wait for servo power",
+                      WaitForControlState(client, true, deadline));
   client.SetDeadline(Deadline::max());
   if (!result.IsOk()) {
     // Even a timed-out request may have taken control. Undo a partial
     // acquisition only while this session can still act on the controller.
     client.CloseExecution();
-    if (lease_.valid())
-      result = WithCleanup(result, client.ReleaseControl());
-    result = WithCleanup(result, lease_.Release());
+    if (lease_.valid()) {
+      const auto cleanup_deadline = std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(config_.move_timeout_ms);
+      result = WithCleanup(result, OpenStep("ReleaseApiControl", client.ReleaseControl(cleanup_deadline)));
+    }
+    result = WithCleanup(result, OpenStep("ReleaseControlLease", lease_.Release()));
     session_client_.reset();
     return result;
   }

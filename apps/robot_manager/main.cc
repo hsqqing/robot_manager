@@ -8,6 +8,7 @@
 #include "robot/control/command_executor.h"
 #include "robot/config/config_loader.h"
 #include "robot/control/state_machine.h"
+#include "robot/types/source_location.h"
 #ifdef ROBOT_HAS_MOCK
 #include "mock_driver.h"
 #endif
@@ -62,14 +63,14 @@ int Run(const std::string& config_path) {
   const robot::StatusOr<robot::ServiceConfig> config =
       robot::LoadServiceConfig(config_path);
   if (!config.ok()) {
-    std::cerr << config.status().message() << '\n';
+    std::cerr << config.status() << '\n';
     return 2;
   }
 #ifdef ROBOT_HAS_GRPC
   const robot::StatusOr<robot::GrpcServerOptions> grpc =
       robot::LoadGrpcServerOptions(config_path);
   if (!grpc.ok()) {
-    std::cerr << grpc.status().message() << '\n';
+    std::cerr << grpc.status() << '\n';
     return 2;
   }
 #endif
@@ -78,7 +79,8 @@ int Run(const std::string& config_path) {
       CreateDriver(config.value().driver_name);
   if (driver == nullptr) {
     std::cerr << "driver '" << config.value().driver_name
-              << "' is unavailable in this build\n";
+              << "' is unavailable in this build "
+              << robot::SourceLocation::Current() << '\n';
     return 2;
   }
 
@@ -87,7 +89,7 @@ int Run(const std::string& config_path) {
                                   config.value().executor_options);
   const robot::Status start_status = executor.Start(config.value().connection);
   if (!start_status.ok()) {
-    std::cerr << "failed to start robot service: " << start_status.message()
+    std::cerr << "failed to start robot service: " << start_status
               << " (vendor_code=" << start_status.vendor_code() << ")\n";
     return 1;
   }
@@ -96,7 +98,8 @@ int Run(const std::string& config_path) {
             << " connected to "
             << config.value().connection.expected_model
             << " at " << config.value().connection.address
-            << ", robot_id=" << config.value().connection.robot_id << '\n';
+            << ", robot_id=" << config.value().connection.robot_id << ' '
+            << robot::SourceLocation::Current() << '\n';
 
 #ifdef ROBOT_HAS_GRPC
   // RunGrpcServer 会阻塞到收到 SIGINT/SIGTERM；返回后统一关闭执行器。
@@ -104,17 +107,19 @@ int Run(const std::string& config_path) {
       robot::RunGrpcServer(grpc.value(), config.value().connection.robot_id,
                            &executor, &g_stop_requested);
   if (!server_status.ok()) {
-    std::cerr << server_status.message() << '\n';
+    std::cerr << server_status << '\n';
     executor.Shutdown();
     return 1;
   }
 #else
-  std::cout << "gRPC transport is disabled in this build; state monitor only\n";
+  std::cout << "gRPC transport is disabled in this build; state monitor only "
+            << robot::SourceLocation::Current() << '\n';
   while (g_stop_requested == 0) {
     const robot::RobotSnapshot state = executor.GetState();
     std::cout << "state=" << robot::LifecycleStateName(state.lifecycle)
               << " connected=" << state.connected << " servo=" << state.servo_on
-              << " moving=" << state.moving << '\n';
+              << " moving=" << state.moving
+              << " source=" << robot::SourceLocation::Current() << '\n';
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }
 #endif

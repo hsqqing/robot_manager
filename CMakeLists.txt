@@ -48,6 +48,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Keep compiler-provided source locations usable on machines outside the build tree.
+add_compile_options("-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=")
+
 option(ROBOT_ENABLE_EFORT "Build the Linux EFORT SDK adapter" OFF)
 option(ROBOT_ENABLE_MOCK "Build the in-memory mock adapter" ON)
 option(ROBOT_ENABLE_GRPC "Build the gRPC service transport" OFF)

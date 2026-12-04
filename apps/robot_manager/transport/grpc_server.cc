@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -76,7 +77,9 @@ bool IsLoopbackListenAddress(const std::string& address) {
       code = ::grpc::StatusCode::INTERNAL;
       break;
   }
-  return ::grpc::Status(code, status.message());
+  std::ostringstream message;
+  message << status;
+  return ::grpc::Status(code, message.str());
 }
 
 robot::v1::CommandState ToProtoCommandState(CommandState state) {
@@ -120,9 +123,9 @@ void PopulateCommandResult(const CommandRecord& record,
       break;
   }
   auto* result = response->mutable_result();
-  result->set_code(record.result.ok() ? fallback
-                                      : ToGrpcStatus(record.result).error_code());
-  result->set_message(record.result.message());
+  const auto status = ToGrpcStatus(record.result);
+  result->set_code(status.ok() ? fallback : status.error_code());
+  result->set_message(status.ok() ? record.result.message() : status.error_message());
   result->set_vendor_code(record.result.vendor_code());
 }
 

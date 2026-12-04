@@ -21,6 +21,8 @@ Graph 宿主加载 robot 节点包，节点自动依赖包内的 `librobot_runti
 
 节点在 `Prepare()` 中自动取得会话句柄。同一进程内，相同资源名和端点共享会话，`robot_id` 和租约参数必须一致。首次创建会话时申请控制租约、获取 API 控制权并请求伺服上电。后续节点复用租约，直到最后一个节点停止或销毁，才请求受控停止、释放 API 控制权并归还租约。注册和生命周期说明见[插件说明](../../README.md)。
 
+取得租约后，申请 API 控制权、请求上电及等待状态确认共用 `grpc.move_timeout_ms` 的启动时限（默认 30 秒）。启动错误会标出失败步骤，例如 `AcquireApiControl` 或 `PowerOn`。
+
 `lease_ttl_ms` 默认 3000，`lease_renew_ms` 默认 1000，配置的续租间隔最多为 TTL 的三分之一。服务端的 `control_lease.ttl_ms` 决定实际租约有效期。持有人可以用 `QueryLease` 读取剩余毫秒数和 UTC 到期时间。客户端通过 `RenewControlLease` 续租，实际间隔取节点参数 `lease_renew_ms` 和服务端返回剩余有效期的三分之一中的较小值。
 
 ## 命令和传输

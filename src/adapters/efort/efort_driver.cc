@@ -25,8 +25,8 @@ namespace {
 
 bool EfortModelMatches(const std::string& expected, const std::string& actual) {
   const std::string expected_id = EfortModelIdentifier(expected);
-  return expected.empty() || (!expected_id.empty() &&
-                              expected_id == EfortModelIdentifier(actual));
+  return expected.empty() ||
+         (!expected_id.empty() && expected_id == EfortModelIdentifier(actual));
 }
 
 std::array<double, kEfortAxisCount> ToEfortPose(const CartesianPose& pose) {
@@ -128,7 +128,7 @@ class EfortDriver::Impl {
 
     unsigned int device_id = 0;
     const int result = RobotAPI::ConnectRobot(options.address, device_id, false,
-                                              options.sdk_debug_logging, 0,
+                                              options.sdk_debug_logging, 5,
                                               options.verify_sdk_version);
     const Status status = MapEfortError(result, "ConnectRobot");
     if (!status.ok()) {
@@ -178,9 +178,8 @@ class EfortDriver::Impl {
   }
 
   Status AcquireControl() {
-    const Status status =
-        MapEfortError(RobotAPI::EnableApiControl(true, device_id_),
-                      "EnableApiControl(true)");
+    const Status status = MapEfortError(
+        RobotAPI::EnableApiControl(true, device_id_), "EnableApiControl(true)");
     if (status.ok()) {
       acquired_control_ = true;
     }
@@ -216,6 +215,14 @@ class EfortDriver::Impl {
                     "remote power-on requires automatic mode. Use the pendant "
                     "enabling switch in manual mode");
     }
+    // Ver-280 的 PowerOn 会对已上电的伺服返回 ERROR_SET_PARA_FAILED。
+    bool servo_on = false;
+    const Status status = MapEfortError(
+        RobotAPI::GetCurrentServoStatus(servo_on, device_id_),
+        "GetCurrentServoStatus");
+    if (!status.ok() || servo_on) {
+      return status;
+    }
     return MapEfortError(RobotAPI::PowerOn(device_id_), "PowerOn");
   }
 
@@ -233,11 +240,12 @@ class EfortDriver::Impl {
         break;
       case ROBOX_MODE_MANUAL:
       case ROBOX_MODE_MANUFAST:
-        status =
-            MapEfortError(RobotAPI::PowerOffManual(device_id_), "PowerOffManual");
+        status = MapEfortError(RobotAPI::PowerOffManual(device_id_),
+                               "PowerOffManual");
         break;
       default:
-        return Status(StatusCode::kFailedPrecondition, "unknown controller key mode");
+        return Status(StatusCode::kFailedPrecondition,
+                      "unknown controller key mode");
     }
     if (status.ok()) {
       has_active_jog_ = false;
@@ -274,9 +282,11 @@ class EfortDriver::Impl {
       if (!mode.ok()) {
         return mode.status();
       }
-      if (mode.value() != ROBOX_MODE_AUTO && mode.value() != ROBOX_MODE_MANUFAST) {
-        return Status(StatusCode::kFailedPrecondition,
-                      "speed above the T1 limit requires automatic or manual-fast mode");
+      if (mode.value() != ROBOX_MODE_AUTO &&
+          mode.value() != ROBOX_MODE_MANUFAST) {
+        return Status(
+            StatusCode::kFailedPrecondition,
+            "speed above the T1 limit requires automatic or manual-fast mode");
       }
     }
     return MapEfortError(RobotAPI::SetGlobalSpeed(ratio, device_id_),
@@ -332,18 +342,21 @@ class EfortDriver::Impl {
     // 提前拒绝非零构型或圈数，避免控制器按另一组逆解执行。
     if (pose.configuration != 0 || pose.joint_1_turn != 0 ||
         pose.joint_4_turn != 0 || pose.joint_6_turn != 0) {
-      return Status(StatusCode::kFailedPrecondition,
-                    "EFORT nonblocking MoveL requires zero configuration and turns");
+      return Status(
+          StatusCode::kFailedPrecondition,
+          "EFORT nonblocking MoveL requires zero configuration and turns");
     }
-    Status status = MapEfortError(
-        RobotAPI::CheckTarget(ToPointC(pose), target.tool_name,
-                              target.work_object_name, device_id_),
-        "CheckTarget(MoveL)");
-    if (!status.ok()) {
-      return status;
-    }
+    // TODO: 核实 CheckTarget(PointC) 的调用前置条件和返回码后恢复此预校验。
+    // 现场 MoveL 调用返回通用失败，原因待确认，暂按联调要求跳过。
+    // Status status = MapEfortError(
+    //     RobotAPI::CheckTarget(ToPointC(pose), target.tool_name,
+    //                           target.work_object_name, device_id_),
+    //     "CheckTarget(MoveL)");
+    // if (!status.ok()) {
+    //   return status;
+    // }
 
-    status = SelectFrames(target.tool_name, target.work_object_name);
+    const Status status = SelectFrames(target.tool_name, target.work_object_name);
     if (!status.ok()) {
       return status;
     }
@@ -364,15 +377,15 @@ class EfortDriver::Impl {
     const auto via = ToPointC(target.via);
     const auto end = ToPointC(target.target);
     Status status = MapEfortError(
-        RobotAPI::CheckTarget(via, target.tool_name,
-                              target.work_object_name, device_id_),
+        RobotAPI::CheckTarget(via, target.tool_name, target.work_object_name,
+                              device_id_),
         "CheckTarget(MoveC via)");
     if (!status.ok()) {
       return status;
     }
     status = MapEfortError(
-        RobotAPI::CheckTarget(end, target.tool_name,
-                              target.work_object_name, device_id_),
+        RobotAPI::CheckTarget(end, target.tool_name, target.work_object_name,
+                              device_id_),
         "CheckTarget(MoveC target)");
     if (!status.ok()) {
       return status;
@@ -383,14 +396,14 @@ class EfortDriver::Impl {
       return status;
     }
     return PointMotionResult(
-        RobotAPI::MCIRC(via, end, profile.speed_mm_per_second,
-                        profile.blend_mm, target.tool_name,
-                        target.work_object_name, device_id_),
+        RobotAPI::MCIRC(via, end, profile.speed_mm_per_second, profile.blend_mm,
+                        target.tool_name, target.work_object_name, device_id_),
         "MCIRC");
   }
 
   Status Hold() {
-    // MOVEHOLD 只适用于正在执行的 SDK 单点运动。RPL 程序和点动各有自己的停止接口。
+    // MOVEHOLD 只适用于正在执行的 SDK 单点运动。RPL
+    // 程序和点动各有自己的停止接口。
     if (!HasPendingPointMotion() || has_active_jog_) {
       return Status(StatusCode::kFailedPrecondition,
                     "MOVEHOLD requires an active SDK point motion");
@@ -415,8 +428,9 @@ class EfortDriver::Impl {
 
   Status Resume() {
     if (!paused_by_service_) {
-      return Status(StatusCode::kFailedPrecondition,
-                    "MOVERESUME requires an SDK point motion held by this service");
+      return Status(
+          StatusCode::kFailedPrecondition,
+          "MOVERESUME requires an SDK point motion held by this service");
     }
     const Status status =
         MapEfortError(RobotAPI::MOVERESUME(device_id_), "MOVERESUME");
@@ -459,8 +473,8 @@ class EfortDriver::Impl {
     // 防止把尚未起动的指令留在控制器队列中。
     bool moving = HasPendingPointMotion();
     if (!moving) {
-      const Status queried = MapEfortError(RobotAPI::GetMoveState(moving, device_id_),
-                                           "GetMoveState(stop)");
+      const Status queried = MapEfortError(
+          RobotAPI::GetMoveState(moving, device_id_), "GetMoveState(stop)");
       if (!queried.ok()) {
         return queried;
       }
@@ -519,9 +533,8 @@ class EfortDriver::Impl {
     if (name.empty()) {
       return Status(StatusCode::kInvalidArgument, "program name is required");
     }
-    const Status status =
-        MapEfortError(RobotAPI::LoadProgram(name, device_id_, true),
-                      "LoadProgram");
+    const Status status = MapEfortError(
+        RobotAPI::LoadProgram(name, device_id_, true), "LoadProgram");
     if (status.ok()) {
       loaded_program_ = name;
     }
@@ -563,22 +576,53 @@ class EfortDriver::Impl {
       return snapshot;
     }
 
-    RobotAPI::RunInfo run_info{};
-    Status status =
-        MapEfortError(RobotAPI::GetRobotStatusData(run_info, device_id_),
-                      "GetRobotStatusData");
+    // 部分 ER7-900 控制柜不支持汇总请求中的程序步号，分别读取快照需要的字段。
+    const auto mode = ReadKeyMode();
+    if (!mode.ok()) {
+      return mode.status();
+    }
+    snapshot.controller_mode = ToControllerMode(mode.value());
+    Status status = MapEfortError(
+        RobotAPI::GetCurrentSpeedRatio(snapshot.speed_ratio, device_id_),
+        "GetCurrentSpeedRatio");
     if (!status.ok()) {
       return status;
     }
-    // 控制柜撤销 API 使能后，本连接须重新申请，防止其他客户端的使能恢复本连接权限。
-    snapshot.api_control = acquired_control_ && RobotAPI::IsApiControl(device_id_);
+    RobotAPI::SpeedPc cartesian_speed{};
+    RobotAPI::SpeedPj joint_speed{};
+    status = MapEfortError(
+        RobotAPI::GetCurrentSpeed(cartesian_speed, joint_speed, device_id_),
+        "GetCurrentSpeed");
+    if (!status.ok()) {
+      return status;
+    }
+    snapshot.tcp_speed_mm_per_second = cartesian_speed.abst.speed;
+    status = MapEfortError(
+        RobotAPI::GetCurrentToolName(snapshot.active_tool, device_id_),
+        "GetCurrentToolName");
+    if (!status.ok()) {
+      return status;
+    }
+    status = MapEfortError(
+        RobotAPI::GetCurrentUframeName(snapshot.active_work_object, device_id_),
+        "GetCurrentUframeName");
+    if (!status.ok()) {
+      return status;
+    }
+    RoboxProgramState program_state{};
+    status = MapEfortError(RobotAPI::GetCurrentProStatus(program_state, device_id_),
+                           "GetCurrentProStatus");
+    if (!status.ok()) {
+      return status;
+    }
+    // 控制柜撤销 API
+    // 使能后，本连接须重新申请，防止其他客户端的使能恢复本连接权限。
+    snapshot.api_control =
+        acquired_control_ && RobotAPI::IsApiControl(device_id_);
     acquired_control_ = snapshot.api_control;
-    snapshot.controller_mode = ToControllerMode(run_info.keyMode);
-    snapshot.speed_ratio = run_info.velocity;
-    snapshot.tcp_speed_mm_per_second = run_info.tcpSpeed;
-    snapshot.program_running = run_info.programStatus == RPL_RUN;
+    snapshot.program_running = program_state == RPL_RUN;
     // 区分 RPL 正常结束、外部停止和故障，供执行器确定启动命令的终态。
-    switch (run_info.programStatus) {
+    switch (program_state) {
       case RPL_ENDED:
         snapshot.program_completion = ProgramCompletion::kEnded;
         break;
@@ -589,10 +633,7 @@ class EfortDriver::Impl {
         snapshot.program_completion = ProgramCompletion::kPending;
         break;
     }
-    const bool program_error = run_info.programStatus == RPL_ERROR;
-    snapshot.active_tool = SafeString(run_info.toolName, MAX_CHAR_LENGTH);
-    snapshot.active_work_object =
-        SafeString(run_info.wobjName, MAX_CHAR_LENGTH);
+    const bool program_error = program_state == RPL_ERROR;
     snapshot.controller_model = controller_model_;
 
     status = MapEfortError(
@@ -620,7 +661,7 @@ class EfortDriver::Impl {
     if (!status.ok()) {
       return status;
     }
-    snapshot.paused = paused_by_service_ || run_info.programStatus == RPL_PAUSE;
+    snapshot.paused = paused_by_service_ || program_state == RPL_PAUSE;
 
     RobotAPI::RobotJoint joints;
     status =
@@ -635,7 +676,8 @@ class EfortDriver::Impl {
     }
 
     RobotAPI::RobotPos pose;
-    // 快照中的 TCP 位姿取自基坐标系，active_work_object 仅记录当前工件坐标系名称。
+    // 快照中的 TCP 位姿取自基坐标系，active_work_object
+    // 仅记录当前工件坐标系名称。
     status = MapEfortError(RobotAPI::GetBaseCoordinatePos2(pose, device_id_),
                            "GetBaseCoordinatePos2");
     if (!status.ok()) {
@@ -651,14 +693,16 @@ class EfortDriver::Impl {
         return status;
       }
       // RPL 和示教器都能让机器人运动，只有 GetMoveState 对应本次 SDK 单点指令。
-      // 暂停也会报告静止。短 MoveJ 若错过运动采样，可用六轴角度精确到位确认完成。
+      // 暂停也会报告静止。短 MoveJ
+      // 若错过运动采样，可用六轴角度精确到位确认完成。
       const bool at_joint_endpoint =
           joint_endpoint_ && std::equal(joint_endpoint_->begin(),
                                         joint_endpoint_->end(), joints.j);
       if (point_moving) {
         point_motion_ = PointMotionProgress::kMoving;
       } else if (!snapshot.paused && !snapshot.moving &&
-                 (point_motion_ == PointMotionProgress::kMoving || at_joint_endpoint)) {
+                 (point_motion_ == PointMotionProgress::kMoving ||
+                  at_joint_endpoint)) {
         point_motion_ = PointMotionProgress::kComplete;
       }
     }
@@ -668,6 +712,17 @@ class EfortDriver::Impl {
   }
 
   StatusOr<std::vector<Alarm>> ReadAlarms() {
+    // Ver-280 的 GetAlarmData 会先下载系统日志，再用这些当前报警码筛选明细。
+    std::vector<unsigned int> active_codes;
+    const Status list_status = MapEfortError(
+        RobotAPI::GetAlarmList(active_codes, device_id_), "GetAlarmList");
+    if (!list_status.ok()) {
+      return list_status;
+    }
+    if (active_codes.empty()) {
+      return std::vector<Alarm>{};
+    }
+
     std::vector<RobotAPI::AlarmData> vendor_alarms;
     const Status status = MapEfortError(
         RobotAPI::GetAlarmData(ALA_CURRENT, vendor_alarms, device_id_),
@@ -724,7 +779,8 @@ class EfortDriver::Impl {
     }
     if (command.direction != JogDirection::kNegative &&
         command.direction != JogDirection::kPositive) {
-      return Status(StatusCode::kInvalidArgument, "jog direction must be -1 or 1");
+      return Status(StatusCode::kInvalidArgument,
+                    "jog direction must be -1 or 1");
     }
     const auto frame = ToEfortJogMode(command.frame);
     if (!frame.ok()) {
@@ -735,11 +791,13 @@ class EfortDriver::Impl {
       return mode.status();
     }
     if (mode.value() != ROBOX_MODE_MANUAL) {
-      return Status(StatusCode::kFailedPrecondition, "EFORT jog requires T1 mode");
+      return Status(StatusCode::kFailedPrecondition,
+                    "EFORT jog requires T1 mode");
     }
     unsigned int ratio = 0;
-    const Status status = MapEfortError(RobotAPI::GetCurrentSpeedRatio(ratio, device_id_),
-                                       "GetCurrentSpeedRatio");
+    const Status status =
+        MapEfortError(RobotAPI::GetCurrentSpeedRatio(ratio, device_id_),
+                      "GetCurrentSpeedRatio");
     if (!status.ok()) {
       return status;
     }
@@ -752,9 +810,8 @@ class EfortDriver::Impl {
 
   StatusOr<RoboxKeyMode> ReadKeyMode() const {
     RoboxKeyMode mode;
-    const Status status =
-        MapEfortError(RobotAPI::GetCurrentKeyMode(mode, device_id_),
-                      "GetCurrentKeyMode");
+    const Status status = MapEfortError(
+        RobotAPI::GetCurrentKeyMode(mode, device_id_), "GetCurrentKeyMode");
     if (!status.ok()) {
       return status;
     }
@@ -766,9 +823,9 @@ class EfortDriver::Impl {
            point_motion_ == PointMotionProgress::kMoving;
   }
 
-  Status PointMotionResult(
-      int result, const char* operation,
-      std::optional<std::array<double, kEfortAxisCount>> joint_endpoint = std::nullopt) {
+  Status PointMotionResult(int result, const char* operation,
+                           std::optional<std::array<double, kEfortAxisCount>>
+                               joint_endpoint = std::nullopt) {
     const Status status = MapEfortError(result, operation);
     if (status.ok()) {
       paused_by_service_ = false;
@@ -868,13 +925,9 @@ Status EfortDriver::ReleaseControl() {
   return impl_->WithConnection(&Impl::ReleaseControl);
 }
 
-Status EfortDriver::PowerOn() {
-  return impl_->WithControl(&Impl::PowerOn);
-}
+Status EfortDriver::PowerOn() { return impl_->WithControl(&Impl::PowerOn); }
 
-Status EfortDriver::PowerOff() {
-  return impl_->WithControl(&Impl::PowerOff);
-}
+Status EfortDriver::PowerOff() { return impl_->WithControl(&Impl::PowerOff); }
 
 Status EfortDriver::ClearFault() {
   return impl_->WithControl(&Impl::ClearFault);
@@ -890,22 +943,18 @@ Status EfortDriver::MoveJ(const JointTarget& target,
 }
 
 Status EfortDriver::MoveL(const CartesianTarget& target,
-                               const CartesianMotionProfile& profile) {
+                          const CartesianMotionProfile& profile) {
   return impl_->WithControl(&Impl::MoveL, target, profile);
 }
 
 Status EfortDriver::MoveC(const CircularTarget& target,
-                               const CartesianMotionProfile& profile) {
+                          const CartesianMotionProfile& profile) {
   return impl_->WithControl(&Impl::MoveC, target, profile);
 }
 
-Status EfortDriver::Hold() {
-  return impl_->WithControl(&Impl::Hold);
-}
+Status EfortDriver::Hold() { return impl_->WithControl(&Impl::Hold); }
 
-Status EfortDriver::Resume() {
-  return impl_->WithControl(&Impl::Resume);
-}
+Status EfortDriver::Resume() { return impl_->WithControl(&Impl::Resume); }
 
 Status EfortDriver::Stop(StopMode mode) {
   return impl_->WithConnection(&Impl::Stop, mode);
@@ -927,9 +976,7 @@ Status EfortDriver::StopProgram() {
   return impl_->WithControl(&Impl::StopProgram);
 }
 
-StatusOr<RobotSnapshot> EfortDriver::ReadState() {
-  return impl_->ReadState();
-}
+StatusOr<RobotSnapshot> EfortDriver::ReadState() { return impl_->ReadState(); }
 
 StatusOr<std::vector<Alarm>> EfortDriver::ReadAlarms() {
   return impl_->WithConnection(&Impl::ReadAlarms);

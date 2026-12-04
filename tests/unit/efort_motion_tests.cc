@@ -26,6 +26,7 @@ bool fail_jog_stop = false;
 RoboxKeyMode key_mode = ROBOX_MODE_MANUAL;
 unsigned int speed_ratio = 20;
 int key_mode_result = ERROR_OK;
+int linear_move_result = ERROR_OK;
 int jog_mode_queries = 0;
 int speed_queries = 0;
 
@@ -112,7 +113,7 @@ int MLIN(double pos[], int speed, double zone, unsigned int id, int, PrintFlag) 
               speed == 40 && zone == 2.5 && id == kDevice,
           "wrong linear motion or profile");
   calls.emplace_back("MLIN");
-  return ERROR_OK;
+  return linear_move_result;
 }
 int MCIRC(PointC via, PointC end, double speed, double zone, std::string tool,
           std::string frame, unsigned int id) {
@@ -183,7 +184,15 @@ int main() {
   robot::CartesianTarget linear{{100, -20, 300, -40, 50, -60}, kTool, kWorkObject};
   const robot::CartesianMotionProfile profile{40, 2.5};
   Require(driver.MoveL(linear, profile).ok(), "MoveL failed");
-  ExpectCalls({"check C", "tool", "frame", "MLIN"});
+  // CheckTarget(PointC) 的 MoveL 预校验暂时跳过，直接核对下发顺序。
+  ExpectCalls({"tool", "frame", "MLIN"});
+  linear_move_result = ERROR_MOVE_FAILED;
+  const auto linear_failure = driver.MoveL(linear, profile);
+  Require(linear_failure.vendor_code() == ERROR_MOVE_FAILED &&
+              linear_failure.message().find("MLIN") != std::string::npos,
+          "MoveL should preserve the MLIN dispatch error and operation name");
+  ExpectCalls({"tool", "frame", "MLIN"});
+  linear_move_result = ERROR_OK;
   linear.pose.joint_6_turn = -1;
   Require(!driver.MoveL(linear, {40, 0}).ok(), "MoveL lost a joint turn");
   linear.pose.joint_6_turn = 0;

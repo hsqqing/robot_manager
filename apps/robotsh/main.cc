@@ -16,6 +16,7 @@
 #include "robot/control/command_executor.h"
 #include "robot/control/command_guard.h"
 #include "robot/control/state_machine.h"
+#include "robot/types/source_location.h"
 #include "robot/version.h"
 #ifdef ROBOT_HAS_MOCK
 #include "mock_driver.h"
@@ -69,19 +70,20 @@ int PrintState(const std::string& config_path) {
   const robot::StatusOr<robot::ServiceConfig> config =
       robot::LoadServiceConfig(config_path);
   if (!config.ok()) {
-    std::cerr << config.status().message() << '\n';
+    std::cerr << config.status() << '\n';
     return 2;
   }
   std::unique_ptr<robot::IRobotDriver> driver =
       CreateDriver(config.value().driver_name);
   if (driver == nullptr) {
     std::cerr << "driver '" << config.value().driver_name
-              << "' is unavailable in this build\n";
+              << "' is unavailable in this build "
+              << robot::SourceLocation::Current() << '\n';
     return 2;
   }
   const auto connected = driver->Connect(config.value().connection);
   if (!connected.ok()) {
-    std::cerr << "connect: " << connected.message()
+    std::cerr << "connect: " << connected
               << " (vendor_code=" << connected.vendor_code() << ")\n";
     return 1;
   }
@@ -90,8 +92,7 @@ int PrintState(const std::string& config_path) {
   const auto disconnected = driver->Disconnect();
   if (!snapshot.ok() || !disconnected.ok()) {
     const auto& error = snapshot.ok() ? disconnected : snapshot.status();
-    std::cerr << error.message() << " (vendor_code=" << error.vendor_code()
-              << ")\n";
+    std::cerr << error << " (vendor_code=" << error.vendor_code() << ")\n";
     return 1;
   }
   const auto& state = snapshot.value();
@@ -100,7 +101,8 @@ int PrintState(const std::string& config_path) {
             << " state=" << robot::LifecycleStateName(state.lifecycle)
             << " connected=" << state.connected
             << " servo=" << state.servo_on << " moving=" << state.moving
-            << " alarm=" << state.alarm_active << '\n';
+            << " alarm=" << state.alarm_active
+            << " source=" << robot::SourceLocation::Current() << '\n';
   return state.connected ? 0 : 1;
 }
 
@@ -121,7 +123,8 @@ bool WaitSnapshot(robot::CommandExecutor& executor,
     }
     if (!wait_next_poll()) return false;
   }
-  std::cerr << "timeout waiting for " << description << '\n';
+  std::cerr << "timeout waiting for " << description << ' '
+            << robot::SourceLocation::Current() << '\n';
   return false;
 }
 
@@ -130,7 +133,7 @@ bool WaitDone(robot::CommandExecutor& executor, std::uint64_t command_id,
   while (g_stop_requested == 0) {
     const auto record = executor.GetCommand(command_id);
     if (!record.ok()) {
-      std::cerr << "get command: " << record.status().message() << '\n';
+      std::cerr << "get command: " << record.status() << '\n';
       return false;
     }
     switch (record.value().state) {
@@ -141,7 +144,7 @@ bool WaitDone(robot::CommandExecutor& executor, std::uint64_t command_id,
       case robot::CommandState::kTimedOut:
       case robot::CommandState::kStopped:
         std::cerr << "command did not succeed: "
-                  << record.value().result.message() << '\n';
+                  << record.value().result << '\n';
         return false;
       case robot::CommandState::kQueued:
       case robot::CommandState::kRunning:
@@ -149,7 +152,8 @@ bool WaitDone(robot::CommandExecutor& executor, std::uint64_t command_id,
     }
     if (!wait_next_poll()) return false;
   }
-  std::cerr << "interrupted; submitting stop\n";
+  std::cerr << "interrupted; submitting stop "
+            << robot::SourceLocation::Current() << '\n';
   return false;
 }
 
@@ -164,7 +168,8 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
     const double degrees = std::strtod(argument, &end);
     if (end == argument || *end != '\0' || errno == ERANGE ||
         !std::isfinite(degrees)) {
-      std::cerr << "J" << i + 1 << " requires a finite angle in degrees\n";
+      std::cerr << "J" << i + 1 << " requires a finite angle in degrees "
+                << robot::SourceLocation::Current() << '\n';
       return 2;
     }
     payload.target.position.degrees[static_cast<std::size_t>(i)] = degrees;
@@ -173,7 +178,8 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
     char* end = nullptr;
     const long speed = std::strtol(argv[9], &end, 10);
     if (end == argv[9] || *end != '\0' || speed <= 0 || speed > 100) {
-      std::cerr << "speed-percent must be in (0, 100]\n";
+      std::cerr << "speed-percent must be in (0, 100] "
+                << robot::SourceLocation::Current() << '\n';
       return 2;
     }
     payload.profile.speed_percent = static_cast<int>(speed);
@@ -182,25 +188,27 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
   const robot::StatusOr<robot::ServiceConfig> config =
       robot::LoadServiceConfig(config_path);
   if (!config.ok()) {
-    std::cerr << config.status().message() << '\n';
+    std::cerr << config.status() << '\n';
     return 2;
   }
   if (!config.value().safety_policy.motion_enabled) {
-    std::cerr << "MoveJ is disabled by the site configuration\n";
+    std::cerr << "MoveJ is disabled by the site configuration "
+              << robot::SourceLocation::Current() << '\n';
     return 2;
   }
   // 在连接和上电前先拒绝不符合现场软限位或速度策略的目标。
   const auto target_status =
       robot::CommandGuard(config.value().safety_policy).ValidateMoveJ(payload);
   if (!target_status.ok()) {
-    std::cerr << "MoveJ: " << target_status.message() << '\n';
+    std::cerr << "MoveJ: " << target_status << '\n';
     return 2;
   }
   std::unique_ptr<robot::IRobotDriver> driver =
       CreateDriver(config.value().driver_name);
   if (driver == nullptr) {
     std::cerr << "driver '" << config.value().driver_name
-              << "' is unavailable in this build\n";
+              << "' is unavailable in this build "
+              << robot::SourceLocation::Current() << '\n';
     return 2;
   }
   robot::CommandExecutor executor(std::move(driver),
@@ -209,16 +217,17 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
   const robot::Status start_status =
       executor.Start(config.value().connection);
   if (!start_status.ok()) {
-    std::cerr << "failed to start robot service: " << start_status.message()
+    std::cerr << "failed to start robot service: " << start_status
               << " (vendor_code=" << start_status.vendor_code() << ")\n";
     return 1;
   }
   std::cout << "connected to " << config.value().connection.expected_model
-            << " at " << config.value().connection.address << '\n';
+            << " at " << config.value().connection.address << ' '
+            << robot::SourceLocation::Current() << '\n';
 
   const auto lease = executor.AcquireControlLease("robotsh");
   if (!lease.ok()) {
-    std::cerr << "lease: " << lease.status().message() << '\n';
+    std::cerr << "lease: " << lease.status() << '\n';
     executor.Shutdown();
     return 1;
   }
@@ -235,7 +244,7 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
       const auto renewed =
           executor.RenewControlLease(lease.value().id, "robotsh");
       if (!renewed.ok()) {
-        std::cerr << "renew lease: " << renewed.status().message() << '\n';
+        std::cerr << "renew lease: " << renewed.status() << '\n';
         return false;
       }
       renew_at = renewed.value().expires_at - half_ttl;
@@ -257,7 +266,7 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
   const auto acquire =
       submit(robot::CommandType::kAcquireControl, std::monostate{}, "acquire");
   if (!acquire.ok()) {
-    std::cerr << "submit acquire: " << acquire.status().message() << '\n';
+    std::cerr << "submit acquire: " << acquire.status() << '\n';
     ok = false;
   } else if (WaitDone(executor, acquire.value(), wait_next_poll) &&
              WaitSnapshot(executor,
@@ -268,7 +277,7 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
     const auto power =
         submit(robot::CommandType::kPowerOn, std::monostate{}, "power-on");
     if (!power.ok()) {
-      std::cerr << "submit power-on: " << power.status().message() << '\n';
+      std::cerr << "submit power-on: " << power.status() << '\n';
       ok = false;
     } else if (WaitDone(executor, power.value(), wait_next_poll) &&
                WaitSnapshot(executor,
@@ -279,7 +288,7 @@ int RunMoveJ(const std::string& config_path, int argc, char* argv[]) {
                             "servo-on (READY state)", wait_next_poll)) {
       const auto move = submit(robot::CommandType::kMoveJ, payload, "movej");
       if (!move.ok()) {
-        std::cerr << "submit movej: " << move.status().message() << '\n';
+        std::cerr << "submit movej: " << move.status() << '\n';
         ok = false;
       } else {
         ok = WaitDone(executor, move.value(), wait_next_poll);
